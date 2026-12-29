@@ -54,6 +54,7 @@ var launchDifferences = func() []launchDifference {
 		{settings + `\.remoteControlAtStartup`, "the program is the way in"},
 		{settings + `\.crossSessionInbound`, "a program's session can't accept other sessions' messages yet"},
 		{settings + `\.hooks\.SessionStart\[0\]\.hooks\[0\]\.command`, "it runs the instance's link, which another niwa can take over"},
+		{settings + `\.hooks\.SessionStart\[0\]\.matcher`, "it runs at a first start too, where it leaves the mark ConfirmHooks looks for"},
 		{`launch record\.attribution\..*`, "nobody's dispatch"},
 		{`lineage entry\.principal\..*`, "a program is no principal"},
 		{authority + `(level|level_ceiling|grant_ceiling.*|dispatch)`, "the strictest level, no grant and no dispatch"},
@@ -154,7 +155,7 @@ echo $? > "$status"`
 // stand-in gets, and what niwa records, is what niwa dispatch gives it and
 // records for the same request, apart from the differences on the list.
 func TestAComposedLaunchIsADispatchs(t *testing.T) {
-	built, agent := buildNiwa(t), buildTool(t, "./test/standin/agent")
+	built, agent := buildNiwa(t), buildStandIn(t)
 	program, err := outside()
 	must(t, err)
 	kinds := map[string]recordedKind{}
@@ -223,14 +224,24 @@ func TestAComposedLaunchIsADispatchs(t *testing.T) {
 					composed = append(composed, s)
 				}
 			}
-			if len(composed) != 1 || started.Output != "started "+registeredSession+"\n" {
+			if len(composed) != 1 || started.Output != startsOver+"\nstarted "+registeredSession+"\n" {
 				t.Fatalf("the program started %d sessions, and the session printed %q", len(composed), started.Output)
 			}
+			// The flags that choose how the program talks to the session are its own.
+			talk := []string{"--print", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json"}
+			own := len(composed[0].Args) - len(talk)
+			if own < 0 || !slices.Equal(composed[0].Args[own:], talk) {
+				t.Fatalf("the program's own arguments aren't last: %q", composed[0].Args)
+			}
+			composed[0].Args = composed[0].Args[:own]
 			message := string(contents(t, filepath.Join(w.bin, "first-message")))
 			if message != w.task {
 				t.Errorf("the first message is %q", message)
 			}
 			got := w.startFacts(t, composed[0], registeredSession, started.Registration.DispatchID, started.Registration.InstancePath, message)
+			if marks := w.marksOf(t, started.Launch.StartID); !slices.Equal(marks, []string{"folder", "launch"}) {
+				t.Errorf("the session's start left the marks %q", marks)
+			}
 			w.checkStart(t, composed[0], started.Launch, started.Registration)
 
 			names := slices.Sorted(maps.Keys(want))
