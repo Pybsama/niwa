@@ -598,7 +598,7 @@ var sharedParts = map[string]parts{
 			MissingConfigReason
 			ModeActivityFor ModeRecordFor MountRefusal NamedReason NewClaudeEnvFunc NewDestroyForge NewDestroyWorktrees NewOnReapStep NewOpenRecords
 			NewRemovalEnv NewRemovalGate NewScrubLineWriter NormalizePath ObservedAgentMapping ObservedRunningID OnReapShell OnReapStepBudget
-			OpenHold OrderByReached OrderStoredMappings OverKillWait OwedWakeItems PassDeadline PassReviewKeeps PathWithin PreflightKept
+			OpenHold OrderByReached OrderStoredMappings OverKillWait OwedWakeItems OwedWakeItemsAt PassDeadline PassReviewKeeps PathWithin PreflightKept
 			PrintVerdictsJSON ProgramHold ProvisionedNamesFromConfig QuestionItems ReadNeeds ReadOpenRecordsFunc ReadReviewKeeps ReadSessionRecordDoc ReadSessionsEnded
 			RealListClaudeSessions RealRemoveClaudeSession ReapKeyFor ReapKeyPattern RecordedSessionAnswer RecordLeftoversLetGo RefusalAnswerOf
 			RegisteredConfigSourceURL ReleasedDocs RemedySentence RemovalActivity RemovalAPIURL RemovalGateNow
@@ -610,12 +610,12 @@ var sharedParts = map[string]parts{
 			RunDestroyScan RunningHereWhy RunningSessionReason RunningSessionsIn SameSessionMapping SanitizeOnReapText
 			SanitizeRemovalGateText ScrubDisagreement ScrubGateText ScrubOnReapText SelectBackstopTargets SelectReapTargets
 			SelectStoppedUnits SelectStoredMappingTargets SessionDeleted SessionIDsByInstance SessionJobDirs SessionOwnsProcessFunc SessionsEnded
-			SessionsRootedAtInstance SettleSession SettleStoredMapping SettleStoredMappings SettleWait StagedRemainsReason StagedReviewLabel
+			SessionsRootedAtInstance SettleSession SettleStoredMapping SettleStoredMappings SettleWait StagedRemainsReason StagedReviewLabel StatesUnlisted
 			StoppedActivity StoppedLiveness StoppedLivenessOf StoppedSessionRow StringAt SweepLaunchRecords TrimTreeFunc
 			TryApplyLockFunc UnitSessionFacts UnitSessionFactsFunc UnownedWhy UnplacedDirectory UnplacedMapping
 			UnplacedRunningSession UnreadMayName ValidReapKey ValidSessionIDs VerbDestroy VerdictAnswer VerdictMarkJSON
 			VerdictPassFunc VerdictRequestLimit Verdicts VerdictsDocument VerdictUnitDeadline VetAnswer VetBeforeRemoval
-			VetRemedy WithAnswer WithClaudeCalls WithContinuedRemovalSession WithheldReason WithRemovalSession WithStagedRemains WorkspaceKeptSet
+			VetRemedy WaysOnFromWake WithAnswer WithClaudeCalls WithContinuedRemovalSession WithheldReason WithRemovalSession WithStagedRemains WorkspaceKeptSet
 			WorktreeRemover WriteRemovalRecord WriteRemovalRecordFunc .Act .Ask .askQuestion .Backstop .Candidate .Check
 			.ConfirmsSession
 			.CheckEnded .Declared .DeleteMapping .FinalSayMode .Flush .HeadPR .Keeps .KnownAs .Label .LastMarkedSessionCheck
