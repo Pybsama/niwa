@@ -1845,9 +1845,11 @@ file for each session. While a program holds a session:
   `niwa watch discard` refuse the instance, with the reason `held-by-program` where
   they print one. No flag waives it, `--force` included.
 - `niwa resume` and `niwa retask` refuse the session with the same reason, since
-  they would give it a second process. Nothing is stopped or started first, and
-  `--interrupt` doesn't waive it. A wake niwa sends itself, such as the notice of
-  an authority change, isn't sent either. When the instance's folder is gone,
+  they would give it a second process. (Retask gives `invalid-record` for a session
+  whose launch a program composed, since niwa has no short id of it.) Nothing is
+  stopped or started first, and `--interrupt` doesn't waive it. A wake niwa sends
+  itself, such as the notice of an authority change, isn't sent either. When the
+  instance's folder is gone,
   `niwa resume` still refuses while a program holds a session in that instance,
   whichever session it is, and restores nothing. It knows the instance by the
   dispatch id in the launch record or by its path.
@@ -1868,7 +1870,8 @@ first worktree there, in every workspace, so that no program can begin to hold t
 instance meanwhile. When another command has the lock, the sweep leaves the
 instance's worktrees for the next reap and says so. It doesn't wait for the lock.
 
-A session that ended can be registered again in another instance. A pass that is
+A session that ended can be registered again in another instance, unless its launch
+was composed with [`ComposeLaunch`](library.md). A pass that is
 still settling its old one, running the `[session.on_reap]` command and removing
 the session's record, then leaves the session alone, since its record is the new
 instance's.
@@ -4226,7 +4229,8 @@ can't read a record, it says `could not check` in place of `held`.
 
 A hold goes by the instance's dispatch id where the instance has one of its own
 that niwa can read, and otherwise by its folder. An instance `PrepareInstance`
-made has none, so its hold goes by the folder. An instance without one, made at
+made has none until `ComposeLaunch` gives it one, and until then its hold goes by
+the folder. An instance without one, made at
 the path of an old hold nobody ended, is therefore kept by that hold, and
 `niwa hold end` is the way out. It refuses while a process works in that folder,
 so end the new instance's session first. A hold that session has stays.
@@ -4412,8 +4416,9 @@ resume's move to a new id.
   `--json` the reason is `environment-unusable`);
 - its settings document holds a key `niwa dispatch` never emits (anything but
   the remote-control, cross-session and MCP approval keys, `env` and
-  `hooks`), or a `hooks` key holding anything but the resumed-turn hook
-  dispatch writes, alone (see [the resumed-turn
+  `hooks`), or a `hooks` key holding anything but the resumed-turn hook,
+  alone, as dispatch writes it or as a launch composed for a program has it
+  for that instance (see [the resumed-turn
   hook](program-results.md#the-resumed-turn-hook); a record carrying the
   first-read guard still refuses);
 - its model or session name doesn't start with a letter or digit, or holds
