@@ -330,39 +330,23 @@ func UnplacedMapping(mappings []workspace.SessionMapping, instancePath string) s
 	return ""
 }
 
-// UnreadMayName is why instancePath can't be called unmapped while a session
-// record in the workspace can't be read or parsed: which instance such a
-// record names can't be told, so it may be this one. It is "" when every
-// record was read, and when a readable one names the instance, which is then
-// judged by the sessions it is known to have. mappings and unread are one
-// ReadSessionStore reading, and instancePath is spelled under the root.
+// UnreadMayName is why instancePath can't be called judged while a session record
+// in the workspace is damaged: the record is of the instance, or nobody can tell
+// which one it is of (placeDamaged). Its session may still need the instance,
+// whatever a readable record that names it too says. It is "" when every record
+// was read, and when a readable one names the instance and each damaged one is of
+// another (damagedFor). mappings and unread are one ReadSessionStore reading, and
+// instancePath is spelled under the root.
 func UnreadMayName(mappings []workspace.SessionMapping, unread []error, instancePath string) string {
-	if len(unread) == 0 {
-		return ""
-	}
-	path := filepath.Clean(instancePath)
-	for _, m := range mappings {
-		if m.InstancePath != "" && filepath.Clean(m.InstancePath) == path {
-			return ""
-		}
-	}
-	return "a damaged record may name it; " + RepairRecordStep(unread)
+	return damagedWhy(mappings, unread, instancePath, anywhereByHand)
 }
 
-// RepairRecordStep is what a person does about the session records in unread,
-// then the first of them, why it can't be read and how many more there are.
-// Removing the file is safe only once no session uses the instance it named:
-// without the record that instance reads as one no session owns, and the next
-// command may remove it. Some callers cut the reason at 200 characters, so the
-// step comes first and is short enough to leave the file's name whole
-// (TestDamagedRecord_TheReapLineNamesTheFile).
+// RepairRecordStep is what a person does about the session records in unread
+// where no instance is asked about. Some callers cut a reason at 200 characters,
+// which leaves the file's name, that it's damaged and where the guide says how to
+// repair it (TestDamagedRecord_TheReapLineNamesTheFile).
 func RepairRecordStep(unread []error) string {
-	more := ""
-	if n := len(unread) - 1; n > 0 {
-		more = fmt.Sprintf("; %d more like it", n)
-	}
-	return "repair the file, or remove it from <workspace root>/.niwa/sessions once no session uses the instance: " +
-		unread[0].Error() + more
+	return damagedStep(damagedRecords(nil, unread), "")
 }
 
 // UnownedWhy is why instancePath can't be called unmapped: a mapping that
@@ -456,20 +440,22 @@ func SelectStoredMappingTargets(workspaceRoot, jobsDir string, now time.Time, gr
 		if m.Origin == workspace.MappingOriginWatch {
 			continue
 		}
-		if m.InstancePath != "" {
-			path := filepath.Clean(m.InstancePath)
-			if onDisk[path] {
-				continue
-			}
-			// Gone from the instance list but still on disk: the directory
-			// is there under a spelling the enumeration doesn't produce (a
-			// symlinked path, say), or it isn't an instance any more. Either
-			// way this walk can't say the instance is gone, and running the
-			// command would close a session's state while its directory
-			// may still be in use. Leaving the mapping costs one record.
-			if _, statErr := os.Lstat(path); !os.IsNotExist(statErr) {
-				continue
-			}
+		// One without a path is damaged, not one whose instance is gone.
+		if m.InstancePath == "" {
+			continue
+		}
+		path := filepath.Clean(m.InstancePath)
+		if onDisk[path] {
+			continue
+		}
+		// Gone from the instance list but still on disk: the directory
+		// is there under a spelling the enumeration doesn't produce (a
+		// symlinked path, say), or it isn't an instance any more. Either
+		// way this walk can't say the instance is gone, and running the
+		// command would close a session's state while its directory
+		// may still be in use. Leaving the mapping costs one record.
+		if _, statErr := os.Lstat(path); !os.IsNotExist(statErr) {
+			continue
 		}
 		if verdict, _ := sessionlist.State(m.Agent, m.SessionID, jobsDir, m.InstancePath, now, grace); verdict != sessionlist.IsGone {
 			continue
@@ -499,9 +485,13 @@ func SelectStoredMappingTargets(workspaceRoot, jobsDir string, now time.Time, gr
 // is left alone without a word, as selection leaves it. The next reap asks
 // again in every case.
 //
+// A session a program holds or has open, or may, keeps its mapping too, with one
+// "niwa: kept" line. open is the pass's read of Claude Code's records, for the
+// first question. The one right before anything is removed takes a new read.
+//
 // The error is only ever a config directory that can't be read
 // (config.ConfigDirUnread), which goes for every other mapping too.
-func SettleStoredMapping(workspaceRoot, jobsDir string, m workspace.SessionMapping, onReap *OnReapStep, out io.Writer, grace *sessionlist.GraceWarning) error {
+func SettleStoredMapping(workspaceRoot, jobsDir string, m workspace.SessionMapping, onReap *OnReapStep, open *OpenRecords, out io.Writer, grace *sessionlist.GraceWarning) error {
 	if m.InstancePath != "" {
 		release, err := instancelock.Take(m.InstancePath, "reap")
 		if err != nil {
@@ -515,17 +505,6 @@ func SettleStoredMapping(workspaceRoot, jobsDir string, m workspace.SessionMappi
 		}
 	}
 	if verdict, _ := sessionlist.State(m.Agent, m.SessionID, jobsDir, m.InstancePath, time.Now(), grace); verdict != sessionlist.IsGone {
-		return nil
-	}
-	// The instance is gone, or on a disk that isn't there now. A program that
-	// still holds the session needs its record.
-	if why := ProgramHold(workspaceRoot, "", m.SessionID, time.Now()); why.Reason != "" {
-		name := m.SessionID
-		if m.InstancePath != "" {
-			name = filepath.Base(m.InstancePath)
-		}
-		fmt.Fprintf(out, "niwa: kept the session record of %s: %s: %s\n",
-			removal.ScrubEvidence(name, 80), KeptWord(why.Answer), removal.ScrubEvidence(why.Reason, 400))
 		return nil
 	}
 	current, err := workspace.ReadSessionMapping(workspaceRoot, m.SessionID)
@@ -547,6 +526,21 @@ func SettleStoredMapping(workspaceRoot, jobsDir string, m workspace.SessionMappi
 			removal.ScrubEvidence(name, 80), KeptWord(clidoc.AnswerHeld))
 		return nil
 	}
+	// The instance is gone, or on a disk that isn't there now. A program that
+	// still holds the session, or has it open, needs its record.
+	why := storedMappingHold(workspaceRoot, jobsDir, m, open)
+	if why.Reason == "" {
+		why = storedMappingHold(workspaceRoot, jobsDir, m, nil)
+	}
+	if why.Reason != "" {
+		name := m.SessionID
+		if m.InstancePath != "" {
+			name = filepath.Base(m.InstancePath)
+		}
+		fmt.Fprintf(out, "niwa: kept the session record of %s: %s: %s\n",
+			removal.ScrubEvidence(name, 80), KeptWord(why.Answer), removal.ScrubEvidence(why.Reason, 400))
+		return nil
+	}
 	// The record is the last thing that leads to a job directory Claude Code
 	// left behind, so the directory goes first.
 	dirs := &storedJobDirs{root: workspaceRoot, jobsDir: jobsDir}
@@ -556,6 +550,21 @@ func SettleStoredMapping(workspaceRoot, jobsDir string, m workspace.SessionMappi
 	}
 	onReap.Settle(current)
 	return nil
+}
+
+// storedMappingHold is why m's session is held by a program or open in one, or
+// an empty reason. records is as in OpenQuestion. ProgramHold is asked first
+// for another agent's session, which a program can hold as well: OpenHold finds
+// that one only through a mapping that names an instance.
+func storedMappingHold(workspaceRoot, jobsDir string, m workspace.SessionMapping, records *OpenRecords) KeepWhy {
+	if why := ProgramHold(workspaceRoot, "", m.SessionID, time.Now()); why.Reason != "" {
+		return why
+	}
+	q := OpenQuestion{Root: workspaceRoot, Instance: m.InstancePath, JobsDir: jobsDir, Now: time.Now(), Records: records}
+	if ObservedAgentMapping(m.Agent) {
+		q.Sessions = []OpenSession{{ID: m.SessionID, ShortID: m.Handle}}
+	}
+	return OpenHold(q)
 }
 
 // SameSessionMapping reports whether a and b record the same mapping, field
@@ -709,9 +718,8 @@ func SelectBackstopTargets(workspaceRoot, jobsDir string, now time.Time, grace *
 			continue
 		}
 
-		// Nor one a record that can't be read may name. It is asked last, so
-		// only an instance the backstop would take is reported: a damaged
-		// record may name any instance.
+		// Nor one a damaged record may name. It is asked last, so only an
+		// instance the backstop would take is reported.
 		if why := UnreadMayName(mappings, unread, rec.Path); why != "" {
 			spared = append(spared, SparedInstance{Name: filepath.Base(rec.Path), Reason: why, Answer: clidoc.AnswerCouldNotCheck})
 			continue

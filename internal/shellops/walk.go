@@ -83,6 +83,8 @@ type classifier struct {
 	ops         []Operation
 	opSeen      map[string]bool
 	cmds        []Command
+	// reads are Result.Reads.
+	reads []Command
 	// captured counts the pipes' left sides, substitutions, compound
 	// commands with an output redirect and lists after a bare exec with
 	// one, that the walk is inside: a command's output there is read by the
@@ -99,6 +101,8 @@ type classifier struct {
 	curFunc   string
 	funcDepth int
 	writes    []WriteTarget
+	// fate is the Fate of the operands being recorded in writes.
+	fate Fate
 	// redirectGlobs are the output redirects whose target is a glob
 	// pattern (Result.RedirectGlobs).
 	redirectGlobs []WriteTarget
@@ -388,8 +392,10 @@ func newClassifier(opts Options) *classifier {
 func (c *classifier) result() Result {
 	return Result{
 		Operations: c.ops,
+		Gone:       c.gone(),
 		Commands:   dedupeCommands(c.cmds),
-		Writes: dedupe(c.writes, func(x WriteTarget) string {
+		Reads:      dedupeCommands(c.reads),
+		Writes: dedupe(withoutFate(c.writes), func(x WriteTarget) string {
 			// Removes is in the key: the same path removed by name and
 			// written through stays two targets.
 			return x.Path + "|" + x.Dir + "|" + x.Via + "|" + strconv.FormatBool(x.HomeVar) + "|" + x.NameIn + "|" + x.Name + "|" + strconv.FormatBool(x.NameOwn) + "|" + x.NameSuffix + "|" + strconv.FormatBool(x.NameRel) + "|" + strconv.FormatBool(x.Removes)
@@ -397,7 +403,7 @@ func (c *classifier) result() Result {
 		Refs: dedupe(c.refs, func(x RefTarget) string {
 			return x.Name + "|" + x.Remote + "|" + x.Dir + "|" + x.Via + "|" + strconv.FormatBool(x.Delete) + "|" + strconv.FormatBool(x.ResolvedOnly)
 		}),
-		RedirectGlobs: dedupe(c.redirectGlobs, func(x WriteTarget) string {
+		RedirectGlobs: dedupe(withoutFate(c.redirectGlobs), func(x WriteTarget) string {
 			return x.Path + "|" + x.Dir + "|" + x.Via
 		}),
 		PatternWords: dedupe(c.patternWords, func(x PatternWord) string {
@@ -2055,8 +2061,11 @@ func (c *classifier) walkRedirects(s *syntax.Stmt, sc *scope, depth int, via str
 				c.homeRedirect(r.Word, s, sc, depth, via)
 				c.pwdRedirect(r.Word, sc, depth, via)
 			}
-		case syntax.Hdoc, syntax.DashHdoc, syntax.WordHdoc, syntax.RdrIn:
-			// Here-documents, here-strings and input files: stmtStdin.
+		case syntax.RdrIn:
+			// What the file holds: stmtStdin.
+			c.readRedirect(r.Word, s, sc, depth, via)
+		case syntax.Hdoc, syntax.DashHdoc, syntax.WordHdoc:
+			// Here-documents and here-strings: stmtStdin.
 		default:
 			c.unmodelled(sc, via)
 		}
@@ -2428,7 +2437,8 @@ func (c *classifier) forItemWrites(cmd *syntax.ForClause, sc *scope, depth int, 
 	if lost && (sub.writesMatch() || slices.ContainsFunc(sub.cmds, globsMatch)) {
 		c.readLost(sc)
 	}
-	from := len(c.writes)
+	from, fate := len(c.writes), c.fate
+	c.fate = matchFate(sub.writes)
 	c.addInputs(writes, func() {
 		for _, it := range items {
 			if it.literal || it.glob {
@@ -2436,6 +2446,7 @@ func (c *classifier) forItemWrites(cmd *syntax.ForClause, sc *scope, depth int, 
 			}
 		}
 	})
+	c.fate = fate
 	to := len(c.writes)
 	all = c.forItemPaths(cmd, sub, name, items, sc, depth, via) && bound
 	// The paths the items stand for come before the items themselves, so a
@@ -2521,7 +2532,8 @@ func (c *classifier) forItemPaths(cmd *syntax.ForClause, first *classifier, name
 	items = known
 	part := func(w WriteTarget) bool { return holds(w, findMatch) && (len(filled) > 0 || !whole(w, findMatch)) }
 	if c.tripped || len(items) == 0 || !namesVar("HOME", cmd) && !namesVar("PWD", cmd) && !slices.ContainsFunc(first.writes, part) &&
-		!slices.ContainsFunc(first.redirectGlobs, part) && !slices.ContainsFunc(first.cmds, globsMatch) {
+		!slices.ContainsFunc(first.redirectGlobs, part) && !slices.ContainsFunc(first.cmds, globsMatch) &&
+		!slices.ContainsFunc(slices.Concat(first.cmds, first.reads), func(x Command) bool { return readsMatch(x, findMatch) }) {
 		return !c.tripped
 	}
 	loops := c.loopDepth + 1
@@ -2539,15 +2551,8 @@ func (c *classifier) forItemPaths(cmd *syntax.ForClause, first *classifier, name
 	if c.tripped {
 		return false
 	}
-	marked := func(ws []WriteTarget) (out []WriteTarget) {
-		seen := map[WriteTarget]bool{}
-		for _, w := range ws {
-			if !seen[w] && holds(w, mark) {
-				seen[w] = true
-				out = append(out, w)
-			}
-		}
-		return out
+	marked := func(ws []WriteTarget) []WriteTarget {
+		return distinct(slices.DeleteFunc(slices.Clone(ws), func(w WriteTarget) bool { return !holds(w, mark) }))
 	}
 	writes, globs := marked(sub.writes), marked(sub.redirectGlobs)
 	cmds := slices.DeleteFunc(slices.Clone(sub.cmds), func(x Command) bool {
@@ -2561,11 +2566,15 @@ func (c *classifier) forItemPaths(cmd *syntax.ForClause, first *classifier, name
 	// items, so the product is of all the loops around the body.
 	names := len(items) * (len(writes) + len(globs) + len(cmds))
 	if names > MaxLoopNames {
+		// The reads are filled in whatever becomes of the writes.
+		c.fillReads(sub, mark, items, here)
 		c.takesOver()
 		return false
 	}
-	if key := fmt.Sprint(items, writes, globs, cmds); !c.probing && !c.loopWork.counted[key] {
+	// What becomes of a target is left out: it adds no name.
+	if key := fmt.Sprint(items, withoutFate(writes), withoutFate(globs), cmds); !c.probing && !c.loopWork.counted[key] {
 		if names += c.loopWork.names; names > MaxLoopNames {
+			c.fillReads(sub, mark, items, here)
 			c.takesOver()
 			return false
 		}
@@ -2609,6 +2618,7 @@ func (c *classifier) forItemPaths(cmd *syntax.ForClause, first *classifier, name
 	all = all && (len(cmds) == 0 || len(literal) == len(items))
 	from := len(c.cmds)
 	c.fillGlobsAt(cmds, mark, literal)
+	c.fillReads(sub, mark, items, here)
 	for i := range c.cmds[from:] {
 		c.cmds[from+i].LoopItem = true
 	}

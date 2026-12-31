@@ -181,6 +181,9 @@ owns it (the one niwa recorded when it provisioned or dispatched into the
 instance), through Claude Code's own removal. Claude Code keeps the session's
 transcript, so ` + "`niwa resume <session-id>`" + ` still brings the session
 back in a restored instance. Use --keep-session to keep the session.
+When several sessions use the instance, destroy refuses while another one
+runs. Stopped ones go with the instance, and destroy names every session
+Claude Code still lists before it removes anything.
 
 Before it removes anything, destroy checks the job directory of every session
 whose removal it will ask Claude Code for, under the jobs root Claude Code uses
@@ -207,11 +210,13 @@ everything, --force included.
 Before any prompt, destroy refuses an instance something still needs: a
 session niwa mapped to it that Claude Code lists as running, any other running
 session working inside an instance that has a mapped one (a resume can give a
-session a new id), or the workspace's [session.before_remove] command exiting
-non-zero for it. It lists every reason, removes nothing and exits non-zero.
+session a new id), a session niwa stopped and still owes a wake, gave up on
+waking or can't tell about, or the workspace's [session.before_remove] command
+exiting non-zero for it. It lists every reason, removes nothing and exits
+non-zero.
 --force <name> prints the reasons as overridden and destroys the instance
 anyway, leaving a running session in place. --workspace refuses as a whole
-when any instance is still needed.
+when any instance is still needed, with --force too.
 
 While another command or program (a resume, a reap or another destroy, say) is
 acting on an instance, destroy keeps it, names the holder when it can and exits
@@ -382,8 +387,7 @@ func runDestroyInstance(cmd *cobra.Command, instanceDir, workspaceRoot, landingP
 	}
 
 	// An earlier removal's leftovers are finished under the lock before any
-	// judgment, and a marker or .niwa/ that can't be used is kept with the
-	// way out by hand.
+	// judgment, and a directory whose marker or .niwa/ can't be used is kept.
 	if err := markerUnreadableError(instanceDir); err != nil {
 		return err
 	}
@@ -401,6 +405,12 @@ func runDestroyInstance(cmd *cobra.Command, instanceDir, workspaceRoot, landingP
 	// Before any prompt: a running session or the pre-removal command keeps
 	// the instance unless --force overrides them, and then each is named.
 	listSessions := listClaudeSessionsOnce(cc)
+	// Read before the refusal prints its own reading, so what comes between
+	// the two is named twice rather than never.
+	var owedBefore []removalpass.PreflightItem
+	if force {
+		owedBefore = removalpass.OwedWakeItems(workspaceRoot, instanceDir)
+	}
 	if err := refuseStillNeeded(cmd.ErrOrStderr(), removalpass.VerbDestroy, workspaceRoot, instanceDir, listSessions, force); err != nil {
 		return err
 	}
@@ -437,6 +447,7 @@ func runDestroyInstance(cmd *cobra.Command, instanceDir, workspaceRoot, landingP
 		finisher, closeFinisher = newHandFinisher(cc, workspaceRoot, force)
 		defer closeFinisher()
 		sessions = destroySessions(ctx, workspaceRoot, []string{instanceDir}, listSessions)
+		nameSessions(cmd.ErrOrStderr(), instanceDir, sessions)
 		// With them, the directories Claude Code left of sessions it no
 		// longer lists, which destroy removes itself.
 		var left map[string][]removalpass.ClaudeSessionRow
@@ -496,6 +507,11 @@ func runDestroyInstance(cmd *cobra.Command, instanceDir, workspaceRoot, landingP
 			if err := destroySessionsUnchanged(ctx, workspaceRoot, []string{instanceDir}, listSessions, sessions, force); err != nil {
 				return err
 			}
+		}
+		if force {
+			warnNewOwedWakes(cmd.ErrOrStderr(), workspaceRoot, instanceDir, owedBefore)
+		} else if err := owedWakeRefusal(removalpass.VerbDestroy, workspaceRoot, instanceDir); err != nil {
+			return err
 		}
 		return judged.lookAgain(ctx, removalpass.VerbDestroy, instanceDir, force)
 	})
@@ -653,14 +669,27 @@ func runDestroyAtRoot(cmd *cobra.Command, workspaceRoot, nameArg string, force b
 // internal/workspace/destroy.go's resolveInstanceByName helper so users
 // and scripts that match on the error string continue to work.
 func resolveInstanceByNameAtRoot(workspaceRoot string, instances []string, nameArg string) (string, error) {
+	var unread error
 	for _, dir := range instances {
 		state, loadErr := workspace.LoadState(dir)
 		if loadErr != nil {
+			if filepath.Base(dir) == nameArg {
+				unread = markerUnread(dir, loadErr)
+			}
 			continue
 		}
 		if state.InstanceName == nameArg {
 			return dir, nil
 		}
+	}
+	// One whose state file can't be read is refused here, by its folder's name.
+	// "Not found" would send a person looking for another name, though the instance is
+	// there and what helps is repairing the file, or moving the folder out, as the
+	// refusal says. It is made from the reading above and the folder is never
+	// returned: the file can be repaired by the time it is read again, and the
+	// instance would then go although this lookup couldn't tell what it is.
+	if unread != nil {
+		return "", unread
 	}
 
 	// A directory holding only an empty .niwa/ has no marker to match: a
@@ -782,6 +811,10 @@ func runDestroyEmptyWorkspace(cmd *cobra.Command, workspaceRoot string) (retErr 
 	if err := refuseMountedWorkspace(workspaceRoot); err != nil {
 		return err
 	}
+	// Here, after the judgment and right before the first removal.
+	if err := owedWakesInWorkspace(workspaceRoot, nil); err != nil {
+		return err
+	}
 	judgment := newRootJudgment(workspaceRoot)
 	defer func() {
 		if _, statErr := os.Lstat(workspaceRoot); os.IsNotExist(statErr) {
@@ -814,6 +847,9 @@ func runDestroyEmptyWorkspace(cmd *cobra.Command, workspaceRoot string) (retErr 
 	if err := judgment.lookAgain(context.Background()); err != nil {
 		return err
 	}
+	if err := owedWakesInWorkspace(workspaceRoot, nil); err != nil {
+		return err
+	}
 	if err := refuseMountedWorkspace(workspaceRoot); err != nil {
 		return err
 	}
@@ -827,6 +863,9 @@ func runDestroyEmptyWorkspace(cmd *cobra.Command, workspaceRoot string) (retErr 
 	}
 	defer scheduleGone()
 	if err := judgment.unchanged(context.Background()); err != nil {
+		return err
+	}
+	if err := owedWakesInWorkspace(workspaceRoot, nil); err != nil {
 		return err
 	}
 	if err := judgment.writeRecords(cmd.ErrOrStderr()); err != nil {
@@ -936,8 +975,8 @@ func runDestroyWorkspace(cmd *cobra.Command, workspaceRoot, confirm string) (ret
 	}
 
 	// Before the scan and any prompt: the workspace goes whole or not at all,
-	// so one instance something still needs refuses all of it. --workspace
-	// takes no --force, so there is nothing to override this with.
+	// so one instance something still needs refuses all of it. --force changes
+	// nothing here: an instance niwa owes a wake is destroyed by name first.
 	cc := newClaudeCalls(workspaceRoot)
 	defer cc.Close()
 	ctx := removalpass.WithClaudeCalls(context.Background(), cc)
@@ -948,11 +987,15 @@ func runDestroyWorkspace(cmd *cobra.Command, workspaceRoot, confirm string) (ret
 		for _, k := range kept {
 			answers = append(answers, k.Answer)
 		}
+		way := owedWakeWayUnheld(workspaceRoot, kept)
+		if way != "" {
+			way = "; " + way
+		}
 		answer := removalpass.CombineAnswers(answers...)
 		if answer == clidoc.AnswerCouldNotCheck {
-			return removalpass.WithAnswer(fmt.Errorf("nothing was destroyed: a check couldn't run for %d instance(s); run niwa destroy --workspace again", len(kept)), answer)
+			return removalpass.WithAnswer(fmt.Errorf("nothing was destroyed: a check couldn't run for %d instance(s); run niwa destroy --workspace again%s", len(kept), way), answer)
 		}
-		return removalpass.WithAnswer(fmt.Errorf("nothing was destroyed; %d instance(s) are still needed (destroy the others by name, or run niwa destroy --workspace again once nothing needs them)", len(kept)), answer)
+		return removalpass.WithAnswer(fmt.Errorf("nothing was destroyed; %d instance(s) are still needed (destroy the others by name, or run niwa destroy --workspace again once nothing needs them)%s", len(kept), way), answer)
 	}
 
 	// Directories the root holds that niwa doesn't list have no lock yet: the
@@ -971,6 +1014,18 @@ func runDestroyWorkspace(cmd *cobra.Command, workspaceRoot, confirm string) (ret
 	// Before anything is renamed or the name is asked for, and once more below.
 	if err := refuseMountedWorkspace(workspaceRoot); err != nil {
 		return err
+	}
+	// The directories niwa doesn't list weren't in the preflight.
+	if err := owedWakesInWorkspace(workspaceRoot, instances); err != nil {
+		return err
+	}
+	// Before the scan, which would keep the whole workspace too, as one with a
+	// repository it couldn't check: the command stops here instead, naming the
+	// damaged state file and the ways on.
+	for _, inst := range instances {
+		if err := markerUnreadableError(inst); err != nil {
+			return err
+		}
 	}
 	judgment := newRootJudgment(workspaceRoot)
 	// Registered after the locks' release, so it runs first: a held directory
@@ -1113,6 +1168,9 @@ func runDestroyWorkspace(cmd *cobra.Command, workspaceRoot, confirm string) (ret
 	if err := judgment.lookAgain(ctx); err != nil {
 		return err
 	}
+	if err := owedWakesInWorkspace(workspaceRoot, instances); err != nil {
+		return err
+	}
 	if err := refuseMountedWorkspace(workspaceRoot); err != nil {
 		return err
 	}
@@ -1167,6 +1225,9 @@ func runDestroyWorkspace(cmd *cobra.Command, workspaceRoot, confirm string) (ret
 		}
 	}
 	if err := judgment.unchanged(ctx); err != nil {
+		return err
+	}
+	if err := owedWakesInWorkspace(workspaceRoot, instances); err != nil {
 		return err
 	}
 	// The removal record of what it lets go is written after the last read

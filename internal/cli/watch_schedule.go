@@ -18,6 +18,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/tsukumogami/niwa/internal/buildinfo"
+	"github.com/tsukumogami/niwa/internal/childoutput"
 	"github.com/tsukumogami/niwa/internal/clidoc"
 	"github.com/tsukumogami/niwa/internal/config"
 	"github.com/tsukumogami/niwa/internal/filelock"
@@ -136,6 +137,10 @@ boots it out.
 
 On cron, an install run by an agent session says that it runs no first pass
 and arms the timer without one. Run install from a plain terminal.
+
+With --dry-run, install itself changes nothing: it prints every file and
+command it would write and run.
+` + watcherCheckHelp + `
 
 The schedule id is the registry name (the root's base name when the
 workspace isn't registered) lowercased, with characters outside a-z, 0-9 and
@@ -602,7 +607,7 @@ func checkScheduleToken(ctx context.Context, gh string) error {
 		return fmt.Errorf("no GitHub token is reachable without an exported GITHUB_TOKEN or GH_TOKEN (gh auth token: %s); run `gh auth login`", watch.SanitizeErrorLine(err.Error()))
 	}
 	if res.ExitCode != 0 || strings.TrimSpace(string(res.Stdout)) == "" {
-		reason := watch.SanitizeErrorLine(string(res.Stderr))
+		reason := watch.SanitizeErrorLine(childoutput.Scrub(childoutput.HideEnv(ctx, env), string(res.Stderr)))
 		if reason == "" {
 			reason = fmt.Sprintf("exit status %d, no token", res.ExitCode)
 		}

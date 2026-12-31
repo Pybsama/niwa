@@ -595,6 +595,14 @@ func runDispatch(cmd *cobra.Command, args []string) (retErr error) {
 		return &dispatchRefusal{err: fmt.Errorf("niwa: error: %w", err), reason: clidoc.ReasonGitHubAPIURLInvalid}
 	}
 
+	// (3a'') Claude Code starts no background session in a directory it
+	// doesn't trust. Where neither it nor this workspace's configuration would
+	// give the new instance that trust, refuse here, before the prompt is
+	// captured or anything is created.
+	if err := checkWorkspaceTrust(cmd.Context(), cmd.ErrOrStderr(), dispatchedAgent, workspaceRoot, wsCfg, auth.overlay, gc); err != nil {
+		return err
+	}
+
 	// (3b) A worker is launched at the instance root, and for an agent whose
 	// project layer niwa writes only inside repositories it starts without the
 	// skills, MCP servers and posture the workspace declares -- which it will
@@ -1022,23 +1030,24 @@ func runDispatch(cmd *cobra.Command, args []string) (retErr error) {
 	// (9a-plugins) Under [claude] leave_user_config niwa installs nothing into
 	// the person's Claude Code configuration, so a Claude Code worker gets the
 	// declared plugins and niwa's own as plugin directories, after the
-	// caller's. The setting is read from the effective config -- the value the
-	// provisioning above recorded from the overlay-merged config, or the
-	// workspace config's own -- never from whether the plugin list exists, so
-	// a list gone missing is a refusal rather than a quiet launch without the
+	// caller's. The setting is the one the instance's state records: the
+	// provisioning above can refresh the workspace's configuration, and wsConfig
+	// was read before it. It is never read from whether the plugin list exists,
+	// so a list gone missing is a refusal rather than a quiet launch without the
 	// plugins. The one exception is a state file that can't be read, where the
-	// recorded value is unknown and the workspace config's own may not carry an
-	// overlay's: a list that is there then counts as the setting being on,
-	// since apply writes it only under the setting and removes it otherwise.
+	// recorded value is unknown. Then wsConfig's own counts, and since that may
+	// not carry an overlay's, so does a list that is there: apply writes it only
+	// under the setting and removes it otherwise.
 	// The plugins are Claude Code plugins, and they ride the agent's plugin
 	// directory flag, so an agent whose declaration has none (Codex) gets none
 	// and isn't refused for them. A refusal here goes through the rollback,
 	// which removes the instance.
-	leaveUserConfig := (stateErr == nil && state.LeaveUserConfig) || wsConfig.LeavesUserConfig()
-	if !leaveUserConfig && stateErr != nil {
-		if _, err := os.Lstat(workspace.LaunchPluginsPath(instancePath)); err == nil {
-			leaveUserConfig = true
-		}
+	var leaveUserConfig bool
+	if stateErr == nil {
+		leaveUserConfig = state.LeaveUserConfig
+	} else {
+		_, listErr := os.Lstat(workspace.LaunchPluginsPath(instancePath))
+		leaveUserConfig = wsConfig.LeavesUserConfig() || listErr == nil
 	}
 	launchEnv := callerEnv
 	if spec.Flags.PluginDir != "" && leaveUserConfig {
@@ -1490,7 +1499,7 @@ func runDispatch(cmd *cobra.Command, args []string) (retErr error) {
 		Stdout:      cmd.OutOrStdout(),
 		Stderr:      cmd.ErrOrStderr(),
 	}); err != nil {
-		return fmt.Errorf("niwa: error: launching dispatch worker: %w", err)
+		return withTrustRemedy(fmt.Errorf("niwa: error: launching dispatch worker: %w", err), workspaceRoot)
 	}
 
 	// (10) Capture the worker's session id AND the handle a developer reaches it
@@ -1729,6 +1738,9 @@ func runDispatch(cmd *cobra.Command, args []string) (retErr error) {
 	}
 	if profile.Name != "" {
 		fmt.Fprintf(cmd.ErrOrStderr(), "niwa dispatch: launched with dispatch profile %q\n", profile.Name)
+	}
+	if warning := untrustedClonesWarning(dispatchedAgent, workspaceRoot, instancePath, profile); warning != "" {
+		fmt.Fprintln(cmd.ErrOrStderr(), warning)
 	}
 
 	// (13) Print the session id and the launched agent's own management hints.

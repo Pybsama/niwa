@@ -23,6 +23,7 @@ import (
 	"github.com/tsukumogami/niwa/internal/agentplan"
 	"github.com/tsukumogami/niwa/internal/attribution"
 	"github.com/tsukumogami/niwa/internal/callerplace"
+	"github.com/tsukumogami/niwa/internal/childoutput"
 	"github.com/tsukumogami/niwa/internal/clidoc"
 	"github.com/tsukumogami/niwa/internal/config"
 	"github.com/tsukumogami/niwa/internal/enginebase"
@@ -156,9 +157,10 @@ A worker whose job entry or instance is gone is niwa resume's: retask refuses
 it and names niwa resume. Retask also refuses, before it stops anything, a
 worker that is in the middle of a turn (it doesn't queue the task), a Claude
 Code build older than 2.1.314, saved options that
-differ from the launch record, a current permission policy stricter than the
-recorded mode, another session rooted in the instance, and another command
-or program acting on the instance. Every refusal names one stable state word.
+differ from the launch record, a current permission policy that doesn't let the
+worker go on in its recorded mode, another session rooted in the instance, and
+another command or program acting on the instance. Every refusal names one
+stable state word.
 A worker refused as busy may have no process at all; the refusal then says so
 and names what wakes it: niwa stop, then niwa retask. Before it wakes a worker
 that reads busy with no process, retask looks for a running process of the
@@ -168,6 +170,11 @@ A worker that another program has open is refused as open-elsewhere:
 Claude Code would answer the wake by starting a copy beside it. Close the
 session in that program, then retask again. When retask had already stopped
 the worker's job before it saw this, the refusal says so.
+
+A worker is refused as held-by-program, before anything is stopped, while a
+program that hosts Claude Code holds its session or its instance. The program
+ends its hold, or a person does with niwa hold end. No flag waives it,
+--interrupt included.
 
 --interrupt is for a worker whose turn is stuck, a tool call that never
 returns for example: retask stops the turn instead of refusing the worker as
@@ -294,11 +301,13 @@ func retaskSessionIdentity(v workerView) clidoc.Session {
 // words are a stable contract: scripts and the guide read them, so one is
 // never renamed or dropped, and retaskStateWords lists exactly these.
 //
-// One refusal carries a word from outside this list: a recorded launch
-// environment whose directories no longer pass dispatch's checks gives
-// dispatch's own environment-unusable (clidoc.ReasonEnvironmentUnusable), in
-// retask's text and resume's alike (checkRecordedEnvironmentDirs). It isn't
-// a retask word, so it isn't listed here.
+// Two refusals carry a word from outside this list, in retask's text and
+// resume's alike. A recorded launch environment whose directories no longer
+// pass dispatch's checks gives dispatch's own environment-unusable
+// (clidoc.ReasonEnvironmentUnusable, checkRecordedEnvironmentDirs), and a
+// session a program holds gives the held-by-program every command refuses a
+// hold with (clidoc.ReasonHeldByProgram, refuseHeldStart). Neither is a retask
+// word, so neither is listed here.
 const (
 	retaskUnknownTarget    = "unknown-target"
 	retaskAmbiguousTarget  = "ambiguous-target"
@@ -536,6 +545,10 @@ type retaskHookRefusal struct {
 	Answer   bool
 	Question string
 	Command  string
+	// Stale is what a wake-stale refusal found (observe.UnstickResult.Stale).
+	Stale string
+	// Doubt is the turn in doubt behind a refusal, for its decision line.
+	Doubt observe.Doubt
 }
 
 func (e *retaskHookRefusal) Error() string {
@@ -587,8 +600,8 @@ type workerView struct {
 	// HostMode is the machine's [global] dispatch_permission_mode, and
 	// ConfigPosture the permissions posture the workspace configuration gives
 	// now. Together with the instance's recorded posture they are the mode
-	// current policy gives a new dispatch, which the recorded mode must not
-	// be looser than.
+	// current policy gives a new dispatch, which the recorded mode is held to
+	// (launchplan.ModeAtWake).
 	HostMode      string
 	ConfigPosture string
 	// Unset is the workspace's [session.dispatch_env] unset list, kept out of
@@ -816,6 +829,9 @@ type retaskResult struct {
 	// without a stop carries neither.
 	StoppedAt time.Time
 	TurnID    string
+	// SecondStop is the stop checkAfterWake made, nil when it made none. One
+	// whose command failed is not settled.
+	SecondStop *observe.SecondStop
 	// CutShort says the transcript's last turn changed between the read
 	// right before the stop and the read after it: a message reached the
 	// worker in between, and the stop cut its turn short. Only a wake's stop
@@ -946,8 +962,8 @@ func checkRetaskPrompt(target, prompt string) error {
 
 // resolveRetaskTarget resolves target, under the workspace at root, to the
 // worker retask acts on, without a cobra command. It reads the machine's
-// dispatch permission mode as the cobra path does (machineHostMode and
-// applyHostMode), so the policy check sees the host's mode.
+// dispatch permission mode as the cobra path does (machineHostMode), so the
+// policy check sees the host's mode.
 func resolveRetaskTarget(root, target string) (workerView, error) {
 	hostMode, err := machineHostMode()
 	if err != nil {
@@ -961,9 +977,7 @@ func resolveRetaskTarget(root, target string) (workerView, error) {
 	if err != nil {
 		return workerView{}, err
 	}
-	if err := applyHostMode(&t, verbRetask, target, hostMode); err != nil {
-		return workerView{}, err
-	}
+	t.HostMode = hostMode
 	return retaskViewFor(t, target)
 }
 
@@ -1063,7 +1077,8 @@ type retaskRun struct {
 // lock, then these steps in order, all under the instance's lock:
 //
 //  1. take the lock, re-read the launch record and mapping, check the
-//     instance and the transcript;
+//     instance and the transcript, and refuse a session or an instance a
+//     program that hosts Claude Code holds;
 //  2. check the Claude Code build (`claude --version`) before any stop;
 //  3. list once, read the job state and the transcript and classify the
 //     worker as live idle, live waiting on a person, live busy (under
@@ -1143,9 +1158,17 @@ func retaskCore(ctx context.Context, v workerView, c retaskCaller) (res retaskRe
 	}
 	// resume names retask only for a worker the checks from here to (4b) pass
 	// for the command, and runs them through retaskWouldTake: a check added
-	// here for the command goes there too.
+	// here for the command goes there too. The hold check below is the
+	// exception: resume has asked for the hold itself, under the same lock.
 	if res, err := r.rereadUnderLock(); err != nil {
 		return res, err
+	}
+	// The hold is asked for every caller, before the checks below that depend on
+	// who calls: a session a program holds is neither stopped nor started. No
+	// dispatch id is given: it only serves to ask about an instance whose folder
+	// is gone, which rereadUnderLock has refused.
+	if err := refuseHeldStart(verbRetask, r.target, v.Root, v.InstancePath, "", v.SessionID, v.running()); err != nil {
+		return r.fail(err)
 	}
 	// (1a) niwa authority change wakes a session only to tell it of a
 	// change. When another wake has told it already, nothing is stopped.
@@ -1994,7 +2017,8 @@ func (r *retaskRun) decline(preStopWaiting bool) {
 
 // checkOptionsAndPolicy is step 4 for the CLI: the options Claude Code saved
 // with the job must be the launch record's, since the wake re-applies them,
-// and the recorded permission mode must not be looser than current policy.
+// and the recorded permission mode must be one the worker may keep under
+// current policy, since a wake can't give it another.
 func (r *retaskRun) checkOptionsAndPolicy(snap *workerSnapshot) (retaskResult, error) {
 	v := r.v
 	if v.Record == nil {
@@ -2015,9 +2039,10 @@ func (r *retaskRun) checkOptionsAndPolicy(snap *workerSnapshot) (retaskResult, e
 		posture = st.ClaudePermissions
 	}
 	current, _ := launchplan.DerivePermissionMode("", v.HostMode, posture, v.Spec.Flags)
-	if mode, tightened := launchplan.StricterPermissionMode(v.Spec.PermissionModes, v.Record.PermissionMode, current); tightened {
-		return r.refuse(retaskPolicyTightened, "the worker runs in permission mode %s and current policy gives a new dispatch %s, which is stricter; a wake keeps the recorded mode, so retask won't wake it",
-			displayMode(v.Record.PermissionMode), mode)
+	recorded := v.Record.PermissionMode
+	if mode, kept := launchplan.ModeAtWake(recorded, current); !kept {
+		return r.refuse(retaskPolicyTightened, "the worker runs in permission mode %s and current policy gives a new dispatch %s, %s; a wake keeps the recorded mode, so retask won't wake it. Continue its work with a new dispatch",
+			displayMode(recorded), displayMode(current), policyAgainst(recorded, current, mode))
 	}
 	return r.res, nil
 }
@@ -2134,10 +2159,10 @@ func (r *retaskRun) settleOutcome(before map[string]bool, deliverErr error) (ret
 		return r.handleCopies(copies, before)
 	default:
 		r.res.Outcome = retaskUnconfirmed
-		if deliverErr != nil && r.wakeDir != filepath.Clean(v.InstancePath) && strings.Contains(r.wakeOut.String(), claudeNotTrusted) {
+		if deliverErr != nil && r.wakeDir != filepath.Clean(v.InstancePath) && r.wakeSaid(deliverErr, claudeNotTrusted) {
 			r.res.TurnSaved = true
 			return r.refuse(retaskWakeUnconfirmed, "the worker is stopped, and Claude Code refused to start session %s again because it doesn't trust %s. %sTo have it trusted, %s",
-				v.SessionID, r.wakeDir, r.savedTaskNote(), launchplan.StartDirTrustRemedy(v.InstancePath, r.wakeDir)+".")
+				v.SessionID, r.wakeDir, r.savedTaskNote(deliverErr), launchplan.StartDirTrustRemedy(v.InstancePath, r.wakeDir)+".")
 		}
 		why := "Claude Code didn't show it running"
 		if deliverErr != nil {
@@ -2174,12 +2199,30 @@ func (r *retaskRun) checkAfterWake() (retaskResult, error) {
 	if err := writeStopNoteFunc(v.Root, seenStopNote(r.transcript, v.SessionID, stopPriorBusy, r.c.Kind, r.pending)); err != nil {
 		stopped = fmt.Sprintf("retask couldn't write its stop note (%v), so it didn't stop it; stop it yourself with niwa stop %s", err, shellword.Token(r.target))
 	} else if err := stopSessionFunc(r.ctx, v.ShortID); err != nil {
+		// A stop command that failed may have stopped the session all the same.
+		r.noteSecondStop(false)
 		stopped = fmt.Sprintf("retask could not stop it (%v); stop it with niwa stop %s", err, shellword.Token(r.target))
-	} else if r.waitStopped(v.running(), v.ShortID) == waitTimedOut {
+	} else if settled := r.secondStop(); !settled {
 		stopped = fmt.Sprintf("retask stopped it, but the stop didn't settle in time; niwa stop %s stops it if it is still running", shellword.Token(r.target))
 	}
 	return r.refuse(retaskWokeWithDrift, "the wake continued session %s, but the options Claude Code saved for it afterwards differ from its launch record at %s (%s), so %s. Dispatch the work again. %s",
 		v.SessionID, flag, why, stopped, r.actedNote())
+}
+
+// secondStop waits for the stop checkAfterWake made and notes it. It reports
+// whether the stop settled.
+func (r *retaskRun) secondStop() (settled bool) {
+	settled = r.waitStopped(r.v.running(), r.v.ShortID) != waitTimedOut
+	r.noteSecondStop(settled)
+	return settled
+}
+
+// noteSecondStop notes when the stop checkAfterWake made was, the turn it left
+// the transcript on, and whether it was seen to settle.
+func (r *retaskRun) noteSecondStop(settled bool) {
+	s := &observe.SecondStop{At: time.Now(), Settled: settled}
+	s.TurnID, _ = sources.ReadLastTurnID(r.transcript)
+	r.res.SecondStop = s
 }
 
 // handleCopies removes the copies the wake started and ends the run:
@@ -2610,10 +2653,16 @@ func (r *retaskRun) sayCallsUnread(err error) {
 	}
 }
 
+// wakeSaid reports whether Claude Code printed words on a wake that failed with
+// deliverErr, which has them as printed; wakeOut has them scrubbed.
+func (r *retaskRun) wakeSaid(deliverErr error, words string) bool {
+	return strings.Contains(childoutput.Text(deliverErr), words) || strings.Contains(r.wakeOut.String(), words)
+}
+
 // savedTaskNote is what a run whose wake Claude Code refused says about the
 // task when Claude Code printed that it saved it, else "".
-func (r *retaskRun) savedTaskNote() string {
-	if !strings.Contains(r.wakeOut.String(), claudeSavedTask) {
+func (r *retaskRun) savedTaskNote(deliverErr error) string {
+	if !r.wakeSaid(deliverErr, claudeSavedTask) {
 		return ""
 	}
 	return "Claude Code reported saving the task to deliver when the session next starts, so sending it again could deliver it twice. "

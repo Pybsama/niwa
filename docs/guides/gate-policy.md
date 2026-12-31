@@ -37,6 +37,7 @@ force-push       = "ask"
 repo-delete      = "deny"
 forge-settings   = "deny"
 gate-write       = "deny"
+secret-read      = "deny"
 
 [gate.commands]            # argv prefixes, matched on resolved commands
 deny = ["curl", "wget", "nc", "ncat", "netcat", "gh repo delete", "niwa reap"]
@@ -1121,7 +1122,7 @@ knows which flags take a value and which subcommands exist:
     show-environment`. On macOS it runs nothing to pick launchd.
   - It reads the global config, the workspace and the environment it
     would capture, and looks `niwa` and `gh` up on `PATH`.
-  - Like every niwa command but the gate, it passes through niwa's start-up
+  - Like most niwa commands, it passes through niwa's start-up
     check. That check starts the session watcher (`niwa observe run`,
     detached) when a dispatched session's marker has no watcher running, and
     may print the watch failure notice. A help form doesn't, since `--help`
@@ -1222,8 +1223,8 @@ exemption described below.
 
 A wrong type, an operation mapped to something that's neither an authority
 nor `deny`, `ask` or `allow`, a value the operation doesn't accept
-(`repo-delete`, `forge-settings` and `gate-write` take only `deny`), an
-unknown key, an empty command rule or a tool entry that isn't a valid
+(`repo-delete`, `forge-settings`, `gate-write` and `secret-read` take only
+`deny`), an unknown key, an empty command rule or a tool entry that isn't a valid
 pattern all make the policy fail to load. Every problem is reported at once.
 An `[gate.operations]` key that isn't a catalog operation (a misspelling, or
 one a newer niwa added) is the exception: it's dropped with a warning and
@@ -1260,6 +1261,16 @@ read.
 | `repo-delete` | `gh repo delete`, a `gh api` DELETE on `repos/<o>/<r>` | `deny` (only) | deny |
 | `forge-settings` | a `gh api` write to rulesets, branch protection, environments, actions permissions or hooks, a PATCH on the repository itself, and the ruleset and protection mutations | `deny` (only) | deny |
 | `gate-write` | a write to the gate's own files (below) | `deny` (only) | deny |
+| `secret-read` | a command or a Read call that prints a file that can hold a secret (see [Reads of files that can hold a secret](#reads-of-files-that-can-hold-a-secret)) | `deny` (only) | deny |
+
+niwa reads joined short flags of a gh command one by one, by the rules of gh's
+own flag library and with the flags of gh v2.108.0. A flag that decides the step
+is refused when its value is only known once the line runs, and so is a command
+that names such a flag twice, since it isn't clear which one counts. Others,
+such as `--label`, may repeat, and so may `-f` and `-F` of `gh api`, each with a
+field of its own. `gh api` takes a method by name from `-X` only: a header that
+names one is refused. A name gh fills in, such as `{branch}`, is refused where
+it may decide the step.
 
 A script listed in `[gate.scripts]` is a `script` operation, decided by the
 authority it's listed under. A session niwa didn't dispatch is allowed to run
@@ -1466,11 +1477,13 @@ write under a repository's
 binding is read only for a write such an entry could lift. The surface is
 matched by pattern, so no repo, worktree or instance is missed:
 
-- any `.claude/settings*.json` and anything under a `.claude/hooks/`,
+- any `.claude/settings*.json`, Claude Code's `remote-settings.json` beside
+  them, and anything under a `.claude/hooks/`,
   `.claude/skills/`, `.claude/commands/` or `.claude/agents/` directory, under
   the workspace root or Claude Code's user directory (`~/.claude/`, or
-  `CLAUDE_CONFIG_DIR`), `~/.claude.json`, every `.mcp.json`, and the plugin
-  cache under `~/.claude/plugins/`;
+  `CLAUDE_CONFIG_DIR`), `~/.claude.json` and the `.claude.json` in
+  `CLAUDE_CONFIG_DIR`, every `.mcp.json`, and the plugin cache under
+  `~/.claude/plugins/`;
 - every `.niwa/` directory under the workspace root, except the checkouts
   under `.niwa/worktrees/` and the briefs under `.niwa/dispatch-briefs/`,
   every `.niwa-launch/` directory, every `.niwa-lineage-authority/`
@@ -1535,6 +1548,18 @@ for any unresolved operation, a dispatched session is refused and one no
 dispatch started is asked. Parallel's `will-cite` marker and its working
 directories stay free.
 
+To know which files a settings file links to, or shares its contents with
+through a hard link, the gate lists the `.claude` folders of the instance and
+the workspace root and Claude Code's user directory. A folder that isn't there
+has no settings files. While one can't be listed, for example for its
+permissions, the gate can't tell, so it refuses two kinds of write that it
+otherwise lets through: one to a file with a second name (a hard link), with
+the reason `link-unread`, and, when it is the instance's or the workspace
+root's folder, one to any file with a settings file's name, such as
+`.vscode/settings.json`, with the reason `settings-unread`. A few refusals then
+still call such a path protected, although the gate only can't tell. Making the
+folder readable again ends both.
+
 `.niwa/dispatch-briefs/` holds the briefs `/dispatch` writes and the job
 descriptions standing sessions keep current. Nothing the gate trusts reads
 them, so a session may write them. The directory itself, and everything else
@@ -1570,8 +1595,23 @@ and refusing the `mkdir` would need a lift that nothing else here has. A
 target in a folder known only at run time (`> "$D/x.sh"`) isn't seen here
 either, as for every protected path.
 
-Removing, renaming or replacing a directory that holds any of these counts as
-a write to them. Removing a name with `rm`, `rmdir` or `unlink` takes the
+For one of Claude Code's settings files or niwa's
+`.niwa/launch-settings.json`, the reason names a read that leaves out `env`,
+which can hold secrets: `jq keys <file>` lists the keys, and
+`jq '.<key>' <file>` prints one plain key. For an `.mcp.json` it names the two
+reads that print names only. The gate refuses every other read of these files
+(see [Reads of files that can hold a
+secret](#reads-of-files-that-can-hold-a-secret)). Some other protected files
+can hold a secret too, and for those the reason says to read only the key you
+need: `config.toml` and `provider-auth.toml` in niwa's config directory,
+Claude Code's `.claude.json`, and gh's configuration directory
+`~/.config/gh`. For a glob the reason follows the one match it names, whatever
+else matches. Interpreter code that names one of these files gets the same
+advice. `niwa gate explain` shows the operation's reason as `settings-file`,
+`servers-file` or `secrets-file`.
+
+Removing, renaming or replacing a directory that holds any protected path
+counts as a write to that path. Removing a name with `rm`, `rmdir` or `unlink` takes the
 name and leaves what it leads to alone, so a symbolic link or a hard link to
 a protected file, or a link to a protected directory, can be removed:
 `rm -f build/cl` where `build/cl` is a link to `.claude`, or `rm -f backup.json`
@@ -1652,6 +1692,51 @@ file shares its inode with, so any existing file with more than one link
 counts as protected. A non-literal target (`> "$F"`) isn't treated as a gate
 write.
 
+A folder removed as a whole is judged by all it holds. For `rm` with `-r`, and
+for a `find` that deletes all it finds (`-delete`, or `-exec rm -r`), the gate
+looks all the way through the folder, without following links, and refuses the
+command as a `gate-write` when it finds a protected name: `.claude`, `.niwa`, `.niwa-launch`, the lineage
+directories, `.mcp.json` or `.git`. In three kinds of place a shorter list counts
+from the second level down, since a plain clone in a scratch folder or a build
+folder is an everyday thing:
+
+- in the system's temporary folder: `/tmp` and `/var/tmp`, and on macOS
+  `/private/tmp` and the user's own folder under `/private/var/folders`. The gate
+  doesn't read `TMPDIR`, so a temporary folder anywhere else gets the whole list.
+  So does one of these with the workspace, the instance or a home folder in it;
+- in the calling session's own scratch folder, for a background session of Claude
+  Code: `~/.claude/jobs/<id>/tmp`, where `<id>` is the first eight characters of
+  the session's id. Only what lies below it counts, not the folder itself, the job
+  folder or another session's. The gate takes the id from the hook's input and the
+  home from the system's user database, and reads neither `HOME` nor
+  `CLAUDE_CONFIG_DIR` for it. With a link on the way, or an id of another shape, it
+  doesn't count. Claude Code is seen to use this name but doesn't document it. If
+  the name changes, or the session goes on under another id, folders with a clone
+  in them are refused there as anywhere else, and nothing more is let through;
+- inside a repository, which is where build tools keep clones of their own. A
+  repository that is or holds a home folder, the workspace root or the instance
+  doesn't count as one here, nor does one kept at Claude Code's configuration
+  folder or its job folders.
+
+The shorter list is: a niwa instance's record (`.niwa/instance.json`); a mount,
+or a list of mounts the gate can't read; a worktree of a repository outside the
+folder; a repository with a worktree outside it, gone ones left out unless they
+are locked; and a submodule. A submodule passes only with the whole clone it
+belongs to, or where its git folder lies in the git folder of the repository
+around it and, as far as the gate can read the line, nothing else on it removes
+or changes that git folder. One the gate can't read is refused. For `git clean`
+with `-f` twice a submodule inside a folder it names passes only with its whole
+clone.
+
+An `mv` that takes a folder from elsewhere into one of those places, or into a
+job folder's `tmp`, is looked at that way too, with the whole list.
+
+The look ends after 300,000 files and folders, or 2 seconds, for the whole line.
+A larger folder is refused, and the way on is to remove the folders in it one by
+one. Out of time says nothing about the folder, so trying again may help. No
+role lifts any of this. A line refused for another reason that no role lifts
+isn't looked at further, and keeps that reason.
+
 Two git commands take files git ignores along, and those are judged by what
 the folder they cover holds: `git clean` with `-x` or `-X`, unless it is a dry
 run (`-n`), and `git stash` with `--all` or `-a`, `push` and `save` included.
@@ -1669,11 +1754,12 @@ counts as an ignored one does, and `-e` changes nothing. A path with a pattern
 is looked at from the folder before the first special character (`'build/*'`
 is `build`, `'*.log'` the whole folder).
 
-The look ends after 100,000 files and folders or half a second; a larger
-folder is refused, and so is one the gate can't read. A line whose loops name
-more than 256 folders for these commands, or that names more files than the
-gate can check in that time, is refused too: name fewer in each command. No
-role lifts any of this. For `git clean`, name the files or folders to remove;
+The look ends after 100,000 files and folders, or 300,000 for folders named by
+themselves. Both are counted apart from the 300,000 above; the 2 seconds are
+shared with it. A larger folder is refused, and so is one the gate can't
+read. A line whose loops name more than 256 folders for these commands, or
+that names more files than the gate can check in that time, is refused too:
+name fewer in each command. No role lifts any of this. For `git clean`, name the files or folders to remove;
 for `git stash`, use `-u`, or commit. In a function body, or after a call to
 one or a sourced file, the folders looked at are the one the line starts in
 and those its own `cd`s lead to. A folder or path known only at run time (`cd
@@ -2594,8 +2680,11 @@ The gate doesn't parse the language, so it can't tell a read from a write:
 the name alone counts. Nothing lifts a protected write from interpreter
 code: no role, not even for a repository's own `.niwa/`, and no machine
 setting. The reason names the forms the gate can see instead: read the file
-with `cat`, `jq` or `git config`, or, for a file a role's entry could name, write
-it with the edit tools. Code that
+with `cat`, `jq` or `git config`, or, for a file a role's entry could name,
+write it with the edit tools. For a file that can hold a secret it doesn't
+name `cat`. It names the `jq` reads the gate lets through for one of Claude
+Code's settings files, `.niwa/launch-settings.json` or an `.mcp.json`, and for
+the others it says to read only the key you need. Code that
 names only ordinary paths (`json.load(open('package.json'))`, a test
 fixture under `tests/`) gets no verdict from this.
 
@@ -2633,6 +2722,91 @@ a `joinpath` that adds to the path it's called on
 (`Path('.claude').joinpath('settings.json')`), or a join whose separator is
 a name rather than a literal (`os.sep.join(['.claude', 'settings.json'])`).
 
+### Reads of files that can hold a secret
+
+niwa writes the values a session gets into `env` in Claude Code's settings
+files, and some of them are secrets. A command that prints such a file puts
+them into the session's transcript. So the gate refuses a read of three kinds
+of file, as `secret-read`, in every session, dispatched or not:
+
+- Claude Code's settings files: a `settings*.json` or `remote-settings.json`
+  in any `.claude` folder or in `CLAUDE_CONFIG_DIR` (see [Protected
+  paths](#protected-paths));
+- `.niwa/launch-settings.json`;
+- any `.mcp.json`, where a server's `env`, headers, arguments and address can
+  each hold a secret.
+
+These reads pass:
+
+| File | Reads that pass |
+|---|---|
+| a settings file, `.niwa/launch-settings.json` | `jq keys <file>`, `jq '.env \| keys' <file>`, and `jq '.<key>' <file>` for one plain key other than `env` |
+| `.mcp.json` | `jq keys <file>` and `jq '.mcpServers \| keys' <file>` |
+
+A plain key is letters, digits and `_`, and doesn't start with a digit. The
+`jq` call is read strictly: `jq` by its bare name, then exactly one filter from
+the table, then exactly one file, and nothing else. The file has to be written
+out: the same read given by a pattern, or in a loop over one, is refused. The
+filter can stand in quotes or not. These are refused, among others:
+
+```
+jq . <file>                      # the whole file
+jq '.hooks, .env' <file>         # more than one key
+jq '.[]' <file>                  # every value
+jq -r .hooks <file>              # any option, --arg and --slurpfile included
+jq keys <file> <file>            # more than one file
+cat <file> | jq keys             # cat prints the file first
+jq keys < <file>                 # the file as input
+```
+
+Any other program the gate knows to print a file is refused when it's given
+one of these: `cat`, `head`, `tail`, `less`, `more`, `bat`, `nl`, `cut`,
+`sort`, `sed`, `awk`, `grep`, `rg`, `strings`, `od`, `xxd`, `base64`, `diff`,
+`dd if=`, `yq` and others like them, and so is an input redirect
+(`< <file>`), whatever command reads it. A file attached to an option
+(`diff --from-file=<file>`) or given with `-f` to `grep`, `sed` or `awk` counts
+as read. A command that only says something
+about the file (`ls`, `test`, `wc`, `stat`) isn't. One of the programs above is
+refused even with an option that makes it print nothing of the file, such as
+`grep -q` or `diff -q`. The reason names the reads
+that pass for that kind of file. `niwa gate explain` shows it as
+`settings-read` or `servers-read`.
+
+The file is known by its path, whatever the case of its letters, and through a
+symlink that leads to it. A pattern is judged by what a shell expands it to, so
+`cat .claude/*` is refused where a settings file is in the folder. When the
+line's folder isn't known, or the pattern matches more than the gate looks
+through, the names alone decide.
+
+A Read call is judged by its `file_path` in the same way, and since the tool
+prints the file, it's always refused for these. This acts only where the
+workspace registers the gate's hook for Read. A hook registered for Bash and
+the edit tools alone never sees a Read call.
+
+A passing `jq '.<key>'` prints that key's value whole. The rule goes by where
+niwa writes the values it resolves, which in a settings file and in
+`.niwa/launch-settings.json` is `env`. If a person puts a secret under another
+key, `permissions` or `hooks` say, a read of that key prints it.
+
+The rule is there to stop a read that prints a secret by accident. It doesn't
+catch:
+
+- a path built when the line runs (`cat "$(printf ...)"`), or one in a
+  variable the gate can't read;
+- a script that reads the file itself;
+- a program the gate doesn't know as a reader, which isn't judged;
+- a copy of the file under another name;
+- a search or a print of a whole folder (`grep -r <word> .`);
+- a reader that another program starts on files it finds itself, such as `find`
+  or `xargs`;
+- a tool other than Read that prints lines of a file, such as Grep;
+- a Codex worker, which runs no gate;
+- a workspace that doesn't run the gate's hook.
+
+Two other places where niwa writes resolved values aren't covered: a
+repository's `.local.env` and its `.codex/config.toml`. Read only the key you
+need there.
+
 ## `niwa gate hook`
 
 ```
@@ -2652,24 +2826,29 @@ the gate reads only when case is ignored, since Go's JSON decoder would
 otherwise let it stand in for the field. A Bash or Monitor call's `command`
 must be a string. An edit tool's path is the key that tool writes:
 `notebook_path` for NotebookEdit, `file_path` for Write, Edit and MultiEdit.
+A Read call's path is its `file_path`, held to the same rules.
 It must be present, a string and not empty. The other key may appear only
 with the same value; present with a different one, or as anything but a
 string, it's a payload failure, so a decoy can't be checked in place of the
 path the tool writes. Other keys Claude Code adds (`transcript_path`,
-`hook_event_name` and the like) are ignored.
+`hook_event_name` and the like) are ignored, except `agent_id`. It decides
+whether the call's permission mode is kept (below), and whether the call's entry
+in the [step record](#the-step-record) says that it came from an agent inside the
+session. It never changes the verdict.
 
 `-C` names a directory in the instance the hook is installed in. Pass the
 hook script's own directory: the instance comes from there, never from the
 payload's `cwd`, which the model controls. A Bash or Monitor command is
-classified; an edit tool's path is checked against the protected paths; an
-`mcp__` call is matched against `[gate.tools]`; any other tool gets `none`.
+classified; an edit tool's path is checked against the protected paths; a Read
+call is refused for a [file that can hold a
+secret](#reads-of-files-that-can-hold-a-secret); an `mcp__` call is matched against `[gate.tools]`; any other tool gets `none`.
 niwa binds the session to its dispatch only when an operation needs it.
 
 | Field | Meaning |
 |---|---|
 | `schema` | `niwa.gate/v1` |
 | `verdict` | `none`, `ask` or `deny` |
-| `reason` | Built only from niwa's own vocabularies (operation and authority names, the matched entry), never from the command's text, except that a `gate-write`'s reason shows the path it refuses and the program, option or mode that stopped a role's lift ([the path a refusal shows](#the-path-a-refusal-shows)); at most 300 bytes |
+| `reason` | Built only from niwa's own vocabularies (operation and authority names, the matched entry), never from the command's text, except that a `gate-write`'s or `secret-read`'s reason shows the path it refuses, and a `gate-write`'s the program, option or mode that stopped a role's lift ([the path a refusal shows](#the-path-a-refusal-shows)); at most 300 bytes |
 | `operations` | The operation kinds found, sorted |
 | `failure` | Present only on a failure document: `timeout`, `panic`, `internal`, `policy`, `payload` or `bind` |
 | `cause` | Present only on a `policy` or `timeout` failure. For `policy`, the error that stopped the policy loading, which names the key (and, for a load error, the file); an error for a file that isn't valid TOML names the file and the line; for `timeout`, how many milliseconds the gate waited and how many the watchdog allows. Control characters are replaced and it's at most 1 KiB |
@@ -2680,6 +2859,27 @@ in charge. A `deny` should become exit 2, which blocks even under
 `bypassPermissions`. Exit 0 with a document is the only success; exit 2 with
 nothing on stdout is a usage error or a bad `-C`. Fields may be added later
 without changing the schema string.
+
+In a dispatched instance the hook also keeps the session's `permission_mode`,
+which `niwa dispatch` holds the session's workers to (see [A mode switched while
+the session
+runs](dispatch-permission-mode.md#a-mode-switched-while-the-session-runs)). It
+does so after the verdict is printed, writes only when the mode has changed or an
+earlier change was missed, and waits at most 100 ms for this and the call's entry
+in the [step record](#the-step-record) together. A write that fails or takes
+longer changes nothing about the verdict. A payload that names no mode isn't
+counted, and neither is one that carries `agent_id`, as a subagent's does. The mode
+is recorded in `.niwa-launch/running-mode/` under the workspace root. The file for
+the id niwa has on record for the session goes when the instance is removed. One
+that no launch record names is removed by `niwa reap` 30 days after its last
+change, unless a program holds the session. That is, for example, the file for the
+new id when Claude Code alone resumed the session under one, and for the old id
+when `niwa resume` moved the session to a new one. None is removed that way while
+niwa can't read one of the launch records, while one names no valid session, or while a file
+beside them has a name that is no dispatch's. Folders there, and files whose names
+end in `.tmp`, don't count. Nor is any removed while niwa can't list the records of
+the programs that hold sessions, or can't read one of those records whose file name
+is no session id.
 
 ### The path a refusal shows
 
@@ -2697,9 +2897,10 @@ the home directory is shown as `~`. Another variable's value shows only where
 the line itself gives it (`N=notes`), and a command's output never does.
 
 A reason says that a path is protected, or what a folder holds, only where the
-gate found it. Where it couldn't finish looking (a pattern with too many matches,
-a folder known only at run time, a hard link among too many record copies), it
-says what it couldn't tell and that the path may be protected.
+gate found it, but for a few refusals while a `.claude` folder can't be listed.
+Where it couldn't finish looking (a pattern with too many matches, a folder known
+only at run time, a hard link among too many record copies, a settings folder it
+can't list), it says what it couldn't tell and that the path may be protected.
 
 A character that doesn't print or shows as nothing, and a double quote, is
 shown as `?`. A path over 72 bytes keeps its first 20 and about its last 49,
@@ -2961,11 +3162,13 @@ doesn't hold `cut-release`. Run the re-run as a command of its own to have it
 looked up.
 
 Within a bare command, the run or workflow is named exactly when an id is
-literal digits, a file name is literal, and the repository is known: a
-literal `-R`/`--repo` (`OWNER/REPO` or `HOST/OWNER/REPO`), a literal owner
-and repository in the REST path (with a literal `--hostname` if there is
-one), or, with neither, the repository of the payload's directory. A REST
-path's `{owner}/{repo}` is that directory's repository too. A full
+literal digits, `--job` is given at most once and with no run beside it, a
+file name is literal, every flag is one the command has, and the repository
+is known: a literal `-R`/`--repo` (`OWNER/REPO` or `HOST/OWNER/REPO`), given
+once, a literal owner and repository in the REST path (with a literal
+`--hostname` if there is one), or, with neither, the repository of the
+payload's directory. A REST path's `{owner}/{repo}` is that directory's
+repository too. A full
 `https://` endpoint isn't looked up.
 
 The gate also keeps its earlier checks behind that rule: a line that writes
@@ -3003,17 +3206,18 @@ looks workflows up the same way.
 
 ## When niwa can't decide
 
-`niwa gate` gives itself 1.5 seconds. When it can't answer it prints a
-failure document, verdict `deny` for every session, with `failure` naming
-why:
+`niwa gate` gives itself 1.5 seconds. Time spent looking through a folder that
+a command removes comes on top, up to 2.7 seconds in all. When it can't answer
+it prints a failure document, verdict `deny` for every session, with `failure`
+naming why:
 
 | `failure` | Cause |
 |---|---|
-| `timeout` | The decision ran past the 1.5 s watchdog (a stalled read, a slow disk, a busy machine); `cause` says how long the gate waited and what the watchdog allows |
+| `timeout` | The decision ran past the watchdog's 1.5 s, or 2.7 s with a look through a folder (a stalled read, a slow disk, a busy machine); `cause` says how long the gate waited and what the watchdog allows |
 | `panic` | The decision panicked; stderr gets a fixed line, never the panic's text |
 | `internal` | The decision returned an error, such as a verdict it couldn't encode |
 | `policy` | The `[gate]` policy can't load and the call could be gated; `cause` says why |
-| `payload` | The payload is over 1 MiB, isn't a JSON object, has no `tool_name`, or its `tool_input` isn't an object; the payload or its `tool_input` repeats a key, or has a key that differs from a field the gate reads only by case (`TOOL_NAME` beside `tool_name`, `Command` beside `command`); a Bash or Monitor call's `command` is missing, null or not a string; or an edit tool's path (`notebook_path` for NotebookEdit, `file_path` for the others) is missing, empty or not a string, or the other key is present with a different value |
+| `payload` | The payload is over 1 MiB, isn't a JSON object, has no `tool_name`, or its `tool_input` isn't an object; the payload or its `tool_input` repeats a key, or has a key that differs from a field the gate reads only by case (`TOOL_NAME` beside `tool_name`, `Command` beside `command`); a Bash or Monitor call's `command` is missing, null or not a string; or an edit tool's or Read's path (`notebook_path` for NotebookEdit, `file_path` for the others) is missing, empty or not a string, or the other key is present with a different value |
 | `bind` | The call needed the session's binding and it failed: a `session_id` that isn't a session id, a session mapping that exists but can't be read, or an `[authority]` table that can't load for a session that is bound or carries a dispatch marker |
 
 ```json
@@ -3023,8 +3227,8 @@ why:
 A policy that can't load fails only the calls that could be gated: a command
 whose word a recogniser, a command rule or a script entry could match (`gh`,
 `git`, a network tool, `niwa`, a script, a shell, an interpreter, `eval`), or
-that holds an unresolved operation, any `mcp__` call, and any write to a
-protected path. Everything else gets `none`. A binding that fails likewise
+that holds an unresolved operation, any `mcp__` call, any write to a
+protected path and any `secret-read`. Everything else gets `none`. A binding that fails likewise
 fails only the calls that needed it; a call that needed no binding keeps its
 verdict.
 
@@ -3133,8 +3337,10 @@ Denying every session never widens anything. What the hook script does with a
 failure for a session niwa didn't dispatch is its own choice: dot-niwa's shim
 falls back to the verdict its earlier text-match gate gives, so such a session
 loses nothing while niwa is down. The script's own kill should sit above
-niwa's 1.5 s (the design sets it at 3 s, inside a 5 s bound for the whole
-hook) and treat a missing or invalid answer like a failure document.
+niwa's 2.7 s (the design sets it at 3 s, inside a 5 s bound for the whole
+hook) and treat a missing or invalid answer like a failure document. After its
+answer niwa may take up to 100 ms more to write [the step
+record](#the-step-record), so a call ends within about 2.8 s.
 
 ## The verdict log
 
@@ -3295,6 +3501,7 @@ program downloaded and run. The code reader also tells strings and comments
 from code with a simple per-language lexer, so quoting it doesn't follow (a
 Perl `q{}` or `s/'//`, a JavaScript regular expression holding a quote, a
 Ruby `%q()` or heredoc, a Lua `[==[` string) can make it miss a call that
-follows. Those are for the forge (branch protection, required
+follows. What it misses of reads is listed under [Reads of files that can hold
+a secret](#reads-of-files-that-can-hold-a-secret). The rest are for the forge (branch protection, required
 reviewers on release environments) and the session's own identity to stop.
 See the design's "Routes outside a Bash command" for the full map.

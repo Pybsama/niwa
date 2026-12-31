@@ -89,22 +89,69 @@ const (
 	ReasonTakes       = "takes"
 	ReasonTakesUnread = "takes-unread"
 	ReasonTakesMany   = "takes-many"
+	// ReasonTree marks the gate-write of a removal or a move of a folder that
+	// holds a protected name further down (TreeWrites). The others say what
+	// else is in the folder: a repository, one tied to a place outside, an
+	// instance or a mount; or why the look didn't end: a part that can't be
+	// read, too many entries, or no time left.
+	ReasonTree         = "tree"
+	ReasonTreeRepo     = "tree-repo"
+	ReasonTreeTied     = "tree-tied"
+	ReasonTreeInstance = "tree-instance"
+	ReasonTreeMount    = "tree-mount"
+	ReasonTreeUnread   = "tree-unread"
+	ReasonTreeMany     = "tree-many"
+	ReasonTreeTime     = "tree-time"
 	// ReasonLinkUnread marks a gate-write whose target has another name, where
 	// there are too many launch record copies to tell whether it is one of
-	// theirs (LinkUnread), so its reason doesn't say it is protected.
+	// theirs, or a folder of settings files that can't be listed
+	// (LinkUnread), so its reason doesn't say it is protected.
 	ReasonLinkUnread = "link-unread"
+	// ReasonSettingsUnread marks a gate-write that counts only for its
+	// settings file's name, while a .claude folder can't be listed
+	// (anchors.settingsUnread).
+	ReasonSettingsUnread = "settings-unread"
 	// ReasonSessionEnv marks a gate-write whose target is in Claude Code's
 	// session-env directory, so its reason names those scripts.
 	ReasonSessionEnv = "session-env"
 	// ReasonSessionRecords marks a gate-write whose target is in Claude
 	// Code's sessions directory, so its reason names those records.
 	ReasonSessionRecords = "session-records"
+	// ReasonSettingsFile marks a gate-write whose target is one of Claude
+	// Code's settings files or niwa's launch settings (SecretFileWrite), so its
+	// reason names a read that leaves env out.
+	ReasonSettingsFile = "settings-file"
+	// ReasonSecretsFile marks a gate-write whose target is another protected
+	// file that can hold a secret (SecretFileWrite), so its reason says not
+	// to print it whole.
+	ReasonSecretsFile = "secrets-file"
+	// ReasonServersFile marks a gate-write whose target is an .mcp.json, so its
+	// reason names the reads that print names only.
+	ReasonServersFile = "servers-file"
 )
 
 // Fixed reasons.
 const (
 	reasonGateWrite = "gate-write: {path} is a file or folder the gate protects, and no role lifts a write to it; to read it, use cat or jq in a command of its own; to change it, ask a person to do it from a terminal"
-	reasonWakeWrite = "gate-write: {path} is one of the wake pass's files (its switch, a wake record or the needed stamp); only niwa writes them, and no role lifts that; to see their state, run niwa wake status"
+	// reasonSettingsWrite is reasonGateWrite for one of Claude Code's settings
+	// files, or niwa's launch settings. niwa writes the values a session gets,
+	// secrets among them, into env there, so the read it names lists the keys
+	// and prints one. Only a plain key passes (plainKey), so a read of $schema
+	// is refused. The quotes keep the filter one literal word, whatever key
+	// stands in it.
+	reasonSettingsWrite = "gate-write: {path} is a file or folder the gate protects, and no role lifts that; to read it, use jq keys <file>, then jq '.<key>' <file>, but not env (secrets); plain keys only; to change it, ask a person to do it from a terminal"
+	// reasonSecretsWrite is reasonGateWrite for the other protected files that
+	// can hold a secret. They have no one form, so it names no command.
+	reasonSecretsWrite = "gate-write: {path} is a file or folder the gate protects, and no role lifts a write to it; it can hold secrets, so don't print it whole: read only the key you need; to change it, ask a person to do it from a terminal"
+	// reasonServersWrite is reasonGateWrite for an .mcp.json, with the reads
+	// reasonServersRead names.
+	reasonServersWrite = "gate-write: {path} is a file or folder the gate protects, and no role lifts a write to it; it can hold secrets; for the names in it, use jq keys <file> or jq '.mcpServers | keys' <file>; to change it, ask a person"
+	// reasonSettingsRead and reasonServersRead are for a read of a file that can
+	// hold a secret (SecretReads). They name the forms let through for it, and
+	// each is a whole command once <file> is filled in.
+	reasonSettingsRead = "secret-read: {path} can hold secrets, so the gate refuses a command or tool that prints it, in every session; use jq keys <file>, jq '.env | keys' <file>, or jq '.<key>' <file> for one plain key but env"
+	reasonServersRead  = "secret-read: {path} can hold secrets, so the gate refuses a command or tool that prints it, in every session; for the names in it, use jq keys <file> or jq '.mcpServers | keys' <file>"
+	reasonWakeWrite    = "gate-write: {path} is one of the wake pass's files (its switch, a wake record or the needed stamp); only niwa writes them, and no role lifts that; to see their state, run niwa wake status"
 	// reasonSessionEnvWrite and reasonSessionRecordWrite are for a target in
 	// Claude Code's session-env or sessions directory, under home's .claude,
 	// the account home's or CLAUDE_CONFIG_DIR. Neither is the gate's own,
@@ -119,12 +166,26 @@ const (
 	// nobody knows, which counts by its name alone.
 	reasonParallelUnplaced = "gate-write: {path} may be GNU parallel's configuration, which shapes later parallel runs: the gate can't tell its folder; nothing lifts that for a session; if it's another file, write its full path; if not, ask a person to change it"
 	// reasonLinkUnread is for a file with another name (ReasonLinkUnread).
-	reasonLinkUnread = "gate-write: {path} has another name (a hard link), and there are too many launch record copies to tell whether it is one of theirs; no role lifts that; write to a new file instead"
+	reasonLinkUnread = "gate-write: {path} has another name (a hard link), and niwa can't tell whether it is one of the launch record copies or a settings file; no role lifts that; write to a new file instead"
+	// reasonSettingsUnread is for a file with a settings file's name
+	// (ReasonSettingsUnread).
+	reasonSettingsUnread = "gate-write: {path} has the name of a settings file, and niwa can't list a .claude folder to see whether a link there leads to it; no role lifts that; ask a person to make that folder readable"
 	// reasonTakes, reasonTakesUnread and reasonTakesMany are for git clean with
 	// -x or -X and git stash with --all.
 	reasonTakes       = "gate-write: this git command removes ignored files too, and {path}, which the gate protects, is in what it covers; no role lifts that; for git clean, name only files or folders without it; for git stash, use -u, or commit"
 	reasonTakesUnread = "gate-write: this git command removes ignored files too, and {path} is too large to check, or part of it can't be read; no role lifts that; for git clean, name the files or folders to remove; for git stash, use -u, or commit"
 	reasonTakesMany   = "gate-write: this line runs git clean -x or git stash --all on more files or folders than the gate can check, and one may be or hold a path it protects; no role lifts that; name fewer in each command"
+	// The reasonTree texts are for a folder removed or moved as a whole. For a
+	// repository none says to name what is inside, which would take it apart
+	// piece by piece. The last two are for the git commands too.
+	reasonTree         = "gate-write: {path}, which the gate protects, is in a folder this command removes or moves, and no role lifts that; name the other files or folders there, each in full; only a person removes or moves the protected ones, from a terminal"
+	reasonTreeRepo     = "gate-write: {path} is a repository in a folder this command removes or moves, and no role lifts that; leave the folder as it is and name it in your report; put test clones at /tmp/<dir>/<name>: rm -r /tmp/<dir> works"
+	reasonTreeTied     = "gate-write: {path} is in a folder this command removes or moves, and is tied to a repository or worktree outside it; no role lifts that; leave the folder as it is and name it in your report"
+	reasonTreeInstance = "gate-write: {path} holds the record of a niwa instance and is in a folder this command removes or moves; no role lifts that; leave the folder as it is and name it in your report"
+	reasonTreeMount    = "gate-write: {path} is a mount in a folder this command removes or moves; no role lifts that; leave the folder as it is and name it in your report"
+	reasonTreeUnread   = "gate-write: the gate can't read all of {path}, or the list of mounts, so it can't tell what this command removes or moves; no role lifts that; leave the folder as it is and name it in your report"
+	reasonTreeMany     = "gate-write: {path} is too large to check, and no role lifts that; remove the folders in it one by one"
+	reasonTreeTime     = "gate-write: the gate ran out of time looking through {path}; this says nothing about the folder, so trying again may help; no role lifts that"
 	// reasonParallelName is for a name parallel writes in a directory that
 	// counts as its input, since it may be one of the gate's own names.
 	reasonParallelName = "gate-write: parallel writes a name from its input in {path}, and it may be a protected one (.git, .claude, .mcp.json); no role lifts that; end the name in a suffix such as {/}.bak, or make cp {} <dir>/{/} the whole command"
@@ -151,7 +212,15 @@ const (
 	// tell a read from a write there, and nothing lifts it, so it names the
 	// forms it can see.
 	reasonGateWriteInterpreter = "gate-write: interpreter code or an argument names {path}, which the gate protects, and it can't tell a read from a write there; nothing lifts that; read it with cat, jq or git config; to change it, ask a person"
-	// reasonGateWriteInterpreterRole is that reason for a file a role's
+	// reasonSettingsInterpreter is that reason for one of Claude Code's
+	// settings files, with reasonSettingsWrite's read.
+	reasonSettingsInterpreter = "gate-write: interpreter code or an argument names {path}, which the gate protects; it can't tell reads from writes; nothing lifts that; use jq keys <file>, then jq '.<key>' <file>, but not env (plain keys); to edit it, ask a person"
+	// reasonServersInterpreter is that reason for an .mcp.json.
+	reasonServersInterpreter = "gate-write: interpreter code or an argument names {path}, which the gate protects, and it can't tell a read from a write there; nothing lifts that; use jq keys <file> or jq '.mcpServers | keys' <file>; to change it, ask a person"
+	// reasonSecretsInterpreter is that reason for the other protected files
+	// that can hold a secret.
+	reasonSecretsInterpreter = "gate-write: interpreter code or an argument names {path}, which the gate protects, and it can't tell a read from a write there; nothing lifts that; it can hold secrets, so read only the key you need; to change it, ask a person"
+	// reasonGateWriteInterpreterRole is reasonGateWriteInterpreter for a file a role's
 	// writes entry could let the edit tools write.
 	reasonGateWriteInterpreterRole = "gate-write: interpreter code or an argument names {path}, which the gate protects, and it can't tell a read from a write there; nothing lifts that; read it with cat, jq or git config; a role may let the edit tools write it"
 	// reasonGateWriteInterpreterRemoval is for code making a qualified
@@ -220,9 +289,11 @@ var rewriteHints = map[string]string{
 	shellops.ReasonGhExtension:       "use a built-in gh command",
 	shellops.ReasonGhSubcommand:      "use a gh subcommand the gate knows",
 	shellops.ReasonGitSubcommand:     "use a built-in git command, not an alias",
-	shellops.ReasonUnlistedWorkflow:  "name the workflow file, or the run by its id and a literal --repo",
-	shellops.ReasonGraphQLInput:      "put the query inline in -f query=",
-	shellops.ReasonAPIFields:         "pass gh api fields as literal -f values",
+	shellops.ReasonUnlistedWorkflow:  "name the workflow file, or the run or one --job by its id, and a literal --repo; give --job and --repo once, and only flags the command has",
+	shellops.ReasonGhFlags:           "write the subcommand first, each flag once as gh's manual names it, its value literal; give one endpoint; write a repository or {branch} out",
+	shellops.ReasonGhMethodHeader:    "give the method with -X, and write each header's name out",
+	shellops.ReasonGraphQLInput:      "put the query inline in -f query=, once",
+	shellops.ReasonAPIFields:         "pass gh api fields as literal values, each named once: text with -f, a true or false in full with -F",
 	shellops.ReasonRefspec:           "write the refspec literally",
 	shellops.ReasonDialect:           "use syntax bash and zsh both parse",
 	shellops.ReasonSedExec:           "drop sed's e command",

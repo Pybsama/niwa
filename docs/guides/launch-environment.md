@@ -200,11 +200,13 @@ staged document session takes its workflow plugin from it (see "The launch
 carries the workflow plugin" in `watch-reviews.md`). Dispatch never targets
 such an instance.
 
-Dispatch decides from the config whether to read the list, not from whether
-the file is there. The one exception is an instance state file dispatch
-can't read: the recorded setting is then unknown, so a list that is there
-counts as the setting being on. For a Claude Code worker it adds a `--plugin-dir` pair for
-each listed plugin after the caller's `plugin_dirs`. When the caller's
+Dispatch decides whether to read the list from the setting the instance's
+state records, the one the instance was made with, not from whether the file
+is there. The one exception is an instance state file dispatch can't read: the
+recorded setting is then unknown, so the setting counts as on when
+`workspace.toml` had it on as the dispatch started, or when the list is there.
+For a Claude Code worker it adds a `--plugin-dir` pair for each listed plugin
+after the caller's `plugin_dirs`. When the caller's
 `plugin_dirs` already hold a plugin with the same name, niwa's own included,
 the caller's copy wins and the listed one is left out. Each listed copy gets
 the checks a caller's plugin directory gets: a directory that isn't writable
@@ -331,16 +333,18 @@ overlay, is refused with the `config-invalid` reason, and the message names
 both settings.
 
 So under the setting, trust is yours to give. Claude Code won't start a
-background session in a directory it doesn't trust: the dispatch fails with
-`launching claude: exit status 1:` followed by the last line Claude Code
-wrote, which says the workspace isn't trusted, and niwa removes the instance
-it created. Trust the workspace root once, by starting `claude` there and
-accepting the trust prompt. Outside a git repository Claude Code doesn't ask
-again beneath a directory you've trusted (see
-[instance trust](instance-trust.md)), and an instance root isn't a git
-repository, so that one answer covers every instance niwa creates under the
-root. niwa's warning that a directory is untrusted in Claude Code, printed at
-create and dispatch, is the sign you haven't done it yet.
+background session in a directory it doesn't trust, so dispatch refuses with
+the reason `workspace-untrusted` before it creates an instance (see
+[instance trust](instance-trust.md#when-dispatch-refuses-an-untrusted-workspace)).
+When the user config is missing or can't be read, dispatch goes on, and if
+Claude Code refuses the launch, niwa removes the instance it created. Trust the
+workspace root once, by starting `claude` there and accepting the trust prompt.
+Outside a git repository Claude Code doesn't ask again beneath a directory
+you've trusted (see [instance trust](instance-trust.md)), and an instance root
+isn't a git repository, so that one answer covers every instance niwa creates
+under the root. niwa's warning that a directory is untrusted in Claude Code is
+the sign you haven't done it yet. It's printed at init, create and apply, and at
+a dispatch that goes on although nothing from the root up is trusted.
 
 The workspace root's own settings document follows `workspace.toml` alone, as
 its other settings do. Set only in the overlay, the setting covers every

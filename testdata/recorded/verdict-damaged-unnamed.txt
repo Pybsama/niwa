@@ -17,20 +17,14 @@ exit 0
       "reached": true,
       "checks": [
         {
-          "check": "session",
+          "check": "hold",
           "paths": [],
-          "evidence": "a damaged record may name it; repair the file, or remove it from <workspace root>/.niwa/sessions once no session uses the instance: parsing session record 99999999-0000-4000-8000-000000000009.json: unexpected end of JSON input",
+          "evidence": "open-elsewhere-unknown: session record 99999999-0000-4000-8000-000000000009.json is damaged and may name any instance, so no automatic removal runs; repair it in .niwa/sessions as niwa's guide ephemeral-session-instances.md says. Or, if its session's work is over and niwa owes it no wake (leave it when unsure), a person stops and removes it in Claude Code's agent view, then moves the file out: ...",
           "answer": "could-not-check",
           "due": false
         }
       ],
-      "paths": [
-        {
-          "path": ".niwa/",
-          "class": "generated",
-          "notice": ""
-        }
-      ],
+      "paths": [],
       "trim": [],
       "trim_kept": [],
       "over": null,
@@ -39,3 +33,4 @@ exit 0
   ]
 }
 --- standard error
+niwa: kept fixture-unnamed: could not check: open-elsewhere-unknown: session record 99999999-0000-4000-8000-000000000009.json is damaged and may name any instance, so no automatic removal runs; repair it in .niwa/sessions as niwa's guide ephemeral-session-instances.md says. Or, if its session's work is over and niwa owes it no wake (leave it when unsure), a person stops and removes it in Claude Code's agent view, then moves the file out: unexpected end of JSON input

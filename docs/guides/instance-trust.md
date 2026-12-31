@@ -41,6 +41,98 @@ that existed before you turned the option on catch up on their next `niwa
 apply`. Review instances are the exception: niwa never trusts their
 repository directories (see [Review instances](#review-instances)).
 
+## When dispatch refuses an untrusted workspace
+
+This section is about whether a dispatched worker starts at all, where trust on
+a parent directory does count. The top of this page is about whether Claude Code
+reads an instance's own settings without asking, where it doesn't.
+
+Claude Code won't start a background session in a directory it doesn't trust,
+and `bypassPermissions` mode doesn't change that. So before `niwa dispatch` asks
+for a prompt or creates an instance, it reads Claude Code's user config. It
+refuses, with the reason word `workspace-untrusted`, when both of these hold:
+
+- `trust_instances` isn't on, counting the workspace config and its overlay
+  ([which one wins](#turning-it-on)). niwa fetches both again before it refuses,
+  so a setting you've just merged counts without a `niwa apply`. If niwa can't
+  ask GitHub whether there's a newer version, it warns and decides with the copy
+  it has. If the fetch fails in another way, dispatch goes on, and creating the
+  instance reports the failure.
+- Neither the workspace root nor any directory above it is trusted.
+
+Either of these lets the dispatch through:
+
+- Trust the workspace root once. Run `claude` there, accept the trust prompt
+  and leave. That covers every instance niwa makes under it, on this machine.
+- Set `trust_instances = true`, in the config's own repository if it comes from
+  one. It works with the root still untrusted, for everyone who uses the config,
+  and allows what [trust lets Claude Code do](#what-trust-lets-claude-code-do)
+  in each instance and repository. It can't be on together with
+  `[claude] leave_user_config`, and it doesn't help where Claude Code reads a
+  legacy `.config.json` (see [What niwa writes](#what-niwa-writes)).
+
+`niwa init` prints the command for the first when a dispatch from the new
+workspace wouldn't start. The check is for Claude Code workers only. It never
+writes to Claude Code's user config; the one thing it changes is niwa's own copy
+of the workspace config and overlay, which it refreshes.
+
+When the user config doesn't exist yet, the check lets the dispatch go on, and
+when it can't be read, dispatch says so and goes on. Claude Code then decides at
+the launch. If it refuses, the error names the workspace root as the directory
+to trust, not the instance, which niwa removes.
+
+A workspace root inside a git repository is less certain. When only a directory
+above that repository is trusted, dispatch goes on, but Claude Code may refuse
+the launch. In a linked git worktree with nothing trusted from the root up,
+dispatch goes on too, because trust on the clone the worktree belongs to may be
+enough.
+
+## When dispatch warns about untrusted clones
+
+A clone in an instance is a git repository of its own, so Claude Code doesn't
+count trust on the instance or the workspace root for it. A worker starts
+without that trust, but when it calls `EnterWorktree` with a name to work in the
+clone, the call may wait until a person opens the session
+([what is known about that](worktree.md#when-the-root-isnt-trusted)). So once a
+Claude Code worker is running, `niwa dispatch` prints one warning on standard
+error that names every clone in the new instance without a trust entry of its
+own, and goes on.
+
+Set `trust_instances = true` to have niwa trust the clones in the instances it
+makes, in the config's own repository if it comes from one. Read
+[what trust lets Claude Code do](#what-trust-lets-claude-code-do) first. The
+setting doesn't help where Claude Code reads a legacy `.config.json` (see
+[What niwa writes](#what-niwa-writes)), and it doesn't reach the worker you've
+just dispatched. For that worker's instance, either run `claude` in the clone,
+accept the trust prompt and leave, or run `niwa apply` there once the worker has
+stopped. An apply can pull new commits into a clone that is clean and on its
+default branch, so don't run one under a working session.
+
+A workspace with `[claude] leave_user_config` can't turn the setting on. The
+warning says there to trust each clone by hand, and every dispatch makes new
+clones.
+
+Dispatch says nothing about a clone when:
+
+- `trust_instances` is set, counting the workspace config and its overlay
+  ([which one wins](#turning-it-on)). When it's on, creating the instance trusts
+  the clones, or warns if it couldn't. `trust_instances = false` silences the
+  warning, also with `leave_user_config`; a call by name may still wait there.
+- Claude is turned off for the repo.
+- The worker can't call `EnterWorktree`, because its
+  [dispatch profile](dispatch-profiles.md) drops the tool, or it's a Codex
+  worker, which doesn't read Claude Code's trust.
+- Claude Code's user config doesn't exist yet or can't be read, or niwa can't
+  read the workspace's configuration or the instance's state.
+
+`niwa retask` doesn't print it, because it makes no clones. `niwa resume` doesn't
+either, though a resume that restores a destroyed instance clones every
+repository again: a call by name from that instance's root may wait there too,
+unless the clones are trusted. Both
+[refuse a start in a worktree](ephemeral-session-instances.md#the-trust-a-start-in-a-worktree-needs)
+whose repository isn't trusted. `niwa watch` prints nothing about it, because
+niwa never trusts [a review's clones](#review-instances), whatever the setting.
+
 ## What niwa writes
 
 niwa sets one flag, `projects[<key>].hasTrustDialogAccepted = true`, in Claude

@@ -49,7 +49,7 @@ func summary(r Result) string {
 }
 
 // all is the whole-catalog could-be set as summary renders it.
-const all = "?force-push,forge-settings,gate-write,issue-close,pr-close,pr-merge,protected-push,release-create,release-workflow,repo-delete,script,tag-push"
+const all = "?force-push,forge-settings,gate-write,issue-close,pr-close,pr-merge,protected-push,release-create,release-workflow,repo-delete,script,secret-read,tag-push"
 
 const ghAll = "?force-push,forge-settings,issue-close,pr-close,pr-merge,protected-push,release-create,release-workflow,repo-delete,tag-push"
 
@@ -679,8 +679,8 @@ func TestShellExpansions(t *testing.T) {
 		// A glob command word may expand to an unlisted program too.
 		{cmd: `./merge-exec.s* pr merge 12`, want: "?pr-merge,script"},
 		{cmd: `echo 12 | xargs -tn 1 gh pr merge`, want: "pr-merge"},
-		{cmd: `gh api -X GET -X PUT repos/o/r/pulls/12/merge`, want: "pr-merge"},
-		{cmd: `gh api -X PUT -X GET repos/o/r/pulls/12/merge`, want: ""},
+		{cmd: `gh api -X GET -X PUT repos/o/r/pulls/12/merge`, want: "pr-merge " + ghAll},
+		{cmd: `gh api -X PUT -X GET repos/o/r/pulls/12/merge`, want: "pr-merge " + ghAll},
 		{cmd: `gh api --method=put repos/o/r/pulls/12/merge`, want: "pr-merge"},
 		{cmd: `noglob gh api repos/o/r/pulls?state=open`, want: ""},
 	})

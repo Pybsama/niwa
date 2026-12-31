@@ -473,7 +473,10 @@ decides: the worktree goes once the transcript is gone or hasn't been written
 for the grace. A session like that, left idle for longer than the grace and
 then resumed, finds a clean worktree it was in gone, the same rule reap applies
 to idle ephemeral instances. A hook-made worktree whose payload carried no
-transcript path, and no job entry, can't be judged and stays.
+transcript path, and no job entry, can't be judged and stays. So does one whose
+record gives no well-formed session id when the transcript's file name isn't one
+either: niwa can't ask who has that session open, and says how to remove the
+worktree by hand.
 
 Before it removes one, the sweep asks the workspace's
 [pre-removal command](ephemeral-session-instances.md#the-pre-removal-command)
@@ -945,7 +948,9 @@ Claude Code checks workspace trust before it resolves any hook source. In a
 directory where neither the directory itself nor anything above it is trusted,
 it runs none of the root hooks: no worktree integration, no guard, no context.
 It also won't start a background session there, so a `niwa dispatch` worker
-that's running at all is under a trusted directory.
+that's running at all is under a trusted directory. When dispatch can tell that
+Claude Code would refuse the worker, it
+[refuses before it creates an instance](instance-trust.md#when-dispatch-refuses-an-untrusted-workspace).
 
 niwa doesn't change your trust records to work around this. Instead, after it
 writes the integration into a root, it reads Claude Code's user config
@@ -958,13 +963,23 @@ warning: /home/me/ws/rs is untrusted in Claude Code, so it won't run niwa's work
 The instance-root check runs on every create and apply of an instance; the
 workspace-root check runs on `niwa init` and on `niwa apply` from the workspace
 root. If the config can't be read or parsed, niwa says nothing rather than
-guess.
+guess. When `niwa dispatch` couldn't start a Claude Code worker there yet,
+`niwa init` says that too, with the command that trusts the root.
 
-There are two fixes. Trusting the workspace root in Claude Code covers it and
-every instance under it. Setting `trust_instances = true` has niwa mark each
-instance root and its repos trusted (see [Instance trust](instance-trust.md)),
-which covers sessions launched at an instance root but not the workspace root
-itself.
+There are two fixes. Trusting the workspace root in Claude Code covers the hooks
+and the start of a session there and at every instance under it. Setting
+`trust_instances = true` has niwa mark each instance root and its repos trusted
+(see [Instance trust](instance-trust.md)), which covers sessions launched at an
+instance root but not the workspace root itself.
+
+`EnterWorktree` with a name needs more than the root's trust. The clone it makes
+the worktree from has to be trusted too, because a clone is a git repository of
+its own. In a worker nobody is watching, the call may otherwise wait until a
+person opens the session. That it waits at the trust prompt is inferred from how
+long such calls took with and without the setting; nobody has recorded the
+prompt. `trust_instances = true` trusts the clones, and `niwa dispatch`
+[warns](instance-trust.md#when-dispatch-warns-about-untrusted-clones) when the
+setting is missing and a clone isn't trusted.
 
 Neither the root's trust nor this warning says anything about a session that
 starts in a worktree, as `niwa retask` and `niwa resume` do when a worker's

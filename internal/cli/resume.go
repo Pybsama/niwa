@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -18,6 +17,7 @@ import (
 	"github.com/tsukumogami/niwa/internal/agent"
 	"github.com/tsukumogami/niwa/internal/agentplan"
 	"github.com/tsukumogami/niwa/internal/authority"
+	"github.com/tsukumogami/niwa/internal/childoutput"
 	"github.com/tsukumogami/niwa/internal/clidoc"
 	"github.com/tsukumogami/niwa/internal/config"
 	"github.com/tsukumogami/niwa/internal/enginebase"
@@ -26,7 +26,7 @@ import (
 	"github.com/tsukumogami/niwa/internal/keyreport"
 	"github.com/tsukumogami/niwa/internal/launchplan"
 	"github.com/tsukumogami/niwa/internal/launchreg"
-	"github.com/tsukumogami/niwa/internal/removal"
+	"github.com/tsukumogami/niwa/internal/modecap"
 	"github.com/tsukumogami/niwa/internal/removalpass"
 	"github.com/tsukumogami/niwa/internal/sessionlist"
 	"github.com/tsukumogami/niwa/internal/sessiontranscript"
@@ -67,10 +67,10 @@ grant when the workspace opts in), cloning each repository at its current
 remote state: unpushed work from the destroyed instance isn't restored.
 
 The worker is started again with the permission mode, session name, model,
-settings and environment dispatch recorded, except that the permission mode is
-never more permissive than the one current policy gives a new dispatch: when
-the current one is stricter, resume launches with it and says so. An optional
-prompt is passed to the resumed session.
+settings and environment dispatch recorded, except when current policy doesn't
+let it go on in the recorded permission mode. Then resume launches it in the
+mode policy gives, or in default when that one isn't stricter than the recorded
+mode, and says so. An optional prompt is passed to the resumed session.
 
 The recorded model isn't always the one the session last ran on: a switch made
 while it ran isn't in the record. Resume never refuses for that and doesn't
@@ -94,7 +94,9 @@ so and exits non-zero.
 Resume refuses, before it restores or launches anything, when no record or
 more than one matches, when the session's transcript is gone or the session is
 still running, when another program has the session open (open-elsewhere:
-close it there, then resume again), when something other than the instance
+close it there, then resume again), while a program that hosts Claude Code
+holds the session or its instance (held-by-program: the program ends its hold,
+or a person does with niwa hold end), when something other than the instance
 occupies its path, and when the record fails a check: it is read as input,
 not trusted because niwa wrote it. It also refuses, without waiting, while
 another command or program (a destroy, a reap or another resume, say) is
@@ -255,14 +257,13 @@ func resolveWorkerTarget(cmd *cobra.Command, verb, arg string) (workerTarget, er
 	if err != nil {
 		return workerTarget{}, err
 	}
-	if err := applyHostMode(&t, verb, arg, hostMode); err != nil {
-		return workerTarget{}, err
-	}
+	t.HostMode = hostMode
 	return t, nil
 }
 
-// machineHostMode is the machine half of the host-mode step resume and retask
-// share, the checks dispatch makes at its (2a) with the same refusals: the
+// machineHostMode is the machine's permission mode, which resume and retask
+// compare a worker's recorded one with (launchplan.ModeAtWake), after the
+// checks dispatch makes at its (2a) with the same refusals: the
 // configuration loads, its dispatch permission mode is one Claude Code
 // accepts, and its authority keys hold valid values. It returns the mode.
 func machineHostMode() (string, error) {
@@ -279,19 +280,6 @@ func machineHostMode() (string, error) {
 		return "", err
 	}
 	return hostMode, nil
-}
-
-// applyHostMode is the worker half of the host-mode step: it sets t's host
-// mode and refuses one the agent's declaration can't order against the
-// recorded mode.
-func applyHostMode(t *workerTarget, verb, arg, hostMode string) error {
-	t.HostMode = hostMode
-	if hostMode != "" && !slices.Contains(t.Spec.PermissionModes, hostMode) {
-		return workerRefuse(verb, arg, retaskPolicyTightened,
-			"the current [global] dispatch_permission_mode %q can't be ordered against the recorded mode; %s orders only %s",
-			hostMode, verb, strings.Join(t.Spec.PermissionModes, ", "))
-	}
-	return nil
 }
 
 // loadWorkerWorkspaceConfig loads the workspace configuration, which decides
@@ -491,6 +479,12 @@ func runResume(cmd *cobra.Command, args []string) error {
 	}
 	defer release()
 
+	// The hold comes before settleRekey, which writes. No flag waives it.
+	if err := refuseHeldStart(verbResume, arg, root, instancePath, rec.DispatchID, rec.SessionID,
+		removalpass.ResumedRunningID(rec.SessionID, instancePath, root)); err != nil {
+		return refuse(err)
+	}
+
 	// An earlier resume may have stopped part way through moving the
 	// session's records to a new id. That move is finished before anything
 	// else, so every check below reads the id the session has now.
@@ -672,10 +666,10 @@ func runResume(cmd *cobra.Command, args []string) error {
 	}
 
 	current, _ := launchplan.DerivePermissionMode("", hostMode, posture, spec.Flags)
-	mode, downgraded := launchplan.StricterPermissionMode(spec.PermissionModes, rec.PermissionMode, current)
-	if downgraded {
-		fmt.Fprintf(stderr, "niwa resume: launching with --permission-mode %s, the mode current policy gives, instead of the recorded %s, which is more permissive\n",
-			mode, displayMode(rec.PermissionMode))
+	mode, kept := launchplan.ModeAtWake(rec.PermissionMode, current)
+	modeChanged := mode != rec.PermissionMode
+	if modeChanged {
+		fmt.Fprintf(stderr, "niwa resume: launching with --permission-mode %s%s\n", mode, resumedModeWhy(rec.PermissionMode, current, mode, kept))
 	}
 
 	// An agent with no hook to hand the session its authority block again
@@ -804,7 +798,7 @@ func runResume(cmd *cobra.Command, args []string) error {
 		// value, and the record check refuses a record that carries one.
 		env = append(env, config.ResumedFromEnv+"="+rec.SessionID)
 	}
-	// A downgraded mode goes into the launch record before the launch: the
+	// A changed mode goes into the launch record before the launch: the
 	// record is what `niwa authority check` and the session-start hook read
 	// the session's permission mode from, and the relaunched worker's own
 	// hooks can run before this process gets back from the launch, so they
@@ -813,7 +807,7 @@ func runResume(cmd *cobra.Command, args []string) error {
 	// A write that fails here is tried again after the launch, as before.
 	recordChanged := false
 	unrecordMode := func() {}
-	if downgraded {
+	if modeChanged {
 		narrowed := rec
 		narrowed.PermissionMode = mode
 		if err := launchreg.WriteLaunchRecord(root, narrowed); err != nil {
@@ -827,13 +821,14 @@ func runResume(cmd *cobra.Command, args []string) error {
 	// Read before the launch, since the resumed session writes to the same
 	// transcript.
 	models := readModelDifference(rec.Model, transcript.Path, spec.KnownModels)
+	before := lookBeforeResume(spec.Records, home, root, instancePath, launchDir, rec.SessionID, rows)
 	if err := resumeLaunchFunc(cmd.Context(), bin, argv, launchDir, env); err != nil {
 		unrecordMode()
 		unmap()
 		undoLaunch()
 		// The error carries what the agent printed, which the document
 		// leaves to standard error.
-		if launchDir != filepath.Clean(instancePath) && strings.Contains(err.Error(), claudeNotTrusted) {
+		if launchDir != filepath.Clean(instancePath) && strings.Contains(childoutput.Text(err), claudeNotTrusted) {
 			trust := fmt.Sprintf("Claude Code doesn't trust %s, the directory the session has to start in; to have it trusted, %s", launchDir, launchplan.StartDirTrustRemedy(instancePath, launchDir))
 			return refuse(&documentedError{
 				err:    fmt.Errorf("niwa: error: launching the resumed worker: %w\n%s", err, trust),
@@ -846,17 +841,18 @@ func runResume(cmd *cobra.Command, args []string) error {
 		})
 	}
 
-	// The worker now runs in the mode it was launched with. A downgraded mode
+	// The worker now runs in the mode it was launched with. A changed mode
 	// whose write before the launch failed is written again here, with the
 	// capture's below when the id moves and on its own otherwise: a later
 	// resume or retask compares against the record too, and neither may read
 	// the wider mode the worker no longer has.
 
-	// Capture the job the way dispatch does. Claude Code may report the
-	// conversation under a new id; the mapping and the launch record follow
-	// it, in the order resume_rekey.go gives. A capture that fails leaves the
-	// session mapped under the recorded id, since the worker was started
-	// either way; the next resume then finds it in the listing.
+	// Capture the job by what the launch changed (resume_capture.go). Claude
+	// Code may report the conversation under a new id; the mapping and the
+	// launch record follow it, in the order resume_rekey.go gives. A capture
+	// that fails leaves the session mapped under the recorded id, since the
+	// worker was started either way; the next resume then finds it in the
+	// listing.
 	recordedID := rec.SessionID
 	sessionID := rec.SessionID
 	// shortID is the short id this resume's capture returned. A capture that
@@ -864,8 +860,7 @@ func runResume(cmd *cobra.Command, args []string) error {
 	// report the previous session record's handle, which the relaunch made
 	// stale.
 	shortID := ""
-	recordsRoot := removal.RecordStoreRoot(spec.Records, home, os.Getenv)
-	if id, handle, err := dispatchCapture(spec.Records, recordsRoot, launchDir, resumeCaptureTimeout, nil, 0); err != nil {
+	if id, handle, err := resumeCapture(cmd.Context(), before, resumeCaptureTimeout); err != nil {
 		fmt.Fprintf(stderr, "niwa: warning: could not confirm the resumed session's id, so it stays mapped as %s: %v\n", rec.SessionID, err)
 	} else {
 		if id != rec.SessionID {
@@ -1280,6 +1275,37 @@ func displayMode(m string) string {
 	return m
 }
 
+// policyStricter is policyAgainst's answer where current policy is simply the
+// tighter of the two.
+const policyStricter = "which is stricter"
+
+// policyAgainst says how current, the mode current policy gives, stands to a
+// recorded one retask won't keep, in words that follow current's name. mode is
+// what a resume launches with instead (launchplan.ModeAtWake).
+func policyAgainst(recorded, current, mode string) string {
+	switch {
+	case current == "dontAsk" && recorded != modecap.Bypass:
+		return "which never asks"
+	case current == mode || current == "" && mode == modecap.Default:
+		return policyStricter
+	}
+	return "which niwa can't rank against " + displayMode(recorded)
+}
+
+// resumedModeWhy is the rest of resume's line about a mode other than the
+// recorded one.
+func resumedModeWhy(recorded, current, mode string, kept bool) string {
+	if kept {
+		return ", since the worker has no recorded mode and Claude Code's own settings could name another"
+	}
+	against := policyAgainst(recorded, current, mode)
+	if against == policyStricter {
+		return fmt.Sprintf(", the mode current policy gives, instead of the recorded %s, which is more permissive", displayMode(recorded))
+	}
+	return fmt.Sprintf(" instead of the recorded %s, because current policy gives %s, %s",
+		displayMode(recorded), displayMode(current), against)
+}
+
 // withdrawResumedJob stops and removes the job a resume just started under
 // newID, so a resume that can't finish re-keying leaves nothing running. It
 // returns "" once the job is stopped and removed, or Claude Code no longer
@@ -1467,14 +1493,15 @@ func realResumeLaunch(ctx context.Context, bin string, args []string, dir string
 	cmd.Dir = dir
 	cmd.Env = env
 	if out, err := cmd.CombinedOutput(); err != nil {
-		msg := strings.TrimSpace(string(out))
+		msg := strings.TrimSpace(childoutput.Scrub(childoutput.Handed(ctx, cmd), string(out)))
 		if len(msg) > 2048 {
 			msg = msg[len(msg)-2048:]
 		}
+		err = fmt.Errorf("launching %s: %w", filepath.Base(bin), err)
 		if msg != "" {
-			return fmt.Errorf("launching %s: %w: %s", filepath.Base(bin), err, msg)
+			err = fmt.Errorf("%w: %s", err, msg)
 		}
-		return fmt.Errorf("launching %s: %w", filepath.Base(bin), err)
+		return childoutput.Said(err, string(out))
 	}
 	return nil
 }

@@ -47,6 +47,7 @@ const (
 	WhyAttemptsUnreadable     DecisionReason = "attempts-unreadable"
 	WhyActivityUnreadable     DecisionReason = "activity-unreadable"
 	WhyUnattributedUnreadable DecisionReason = "unattributed-unreadable"
+	WhyTurnInDoubt            DecisionReason = "turn-in-doubt"
 	WhyAgeUnknown             DecisionReason = "age-unknown"
 	WhyInteractive            DecisionReason = "interactive"
 	WhyHeld                   DecisionReason = "held"
@@ -82,8 +83,8 @@ const (
 // The reason words a decision line carries from outside the table: an act
 // whose outcome a restart lost, a pending wake cleared without a wake, and
 // the host's acting turned off by the observer itself. A cant-tell line after
-// a failed act carries retask's own state word instead, which isn't listed
-// here.
+// a failed act carries retask's own state word instead, or the refusal word
+// of a session a program holds, which aren't listed here.
 const (
 	WhyOutcomeLost DecisionReason = "outcome-lost"
 	WhyWakeStale   DecisionReason = "wake-stale"
@@ -260,6 +261,62 @@ type SessionFacts struct {
 	Wait                     Fact[bool]
 	LastPersonActivity       Fact[time.Time]
 	LastUnattributedActivity Fact[time.Time]
+	// TurnInDoubt says why LastUnattributedActivity isn't OK: a wake is owed,
+	// or may be, and niwa can't tell whether the last such turn was a person's.
+	TurnInDoubt bool
+	// PersonDoubt and UnattributedDoubt say that LastPersonActivity or
+	// LastUnattributedActivity isn't OK because of a turn in doubt. DoubtFor
+	// gives a decision line's.
+	PersonDoubt       Doubt
+	UnattributedDoubt Doubt
+}
+
+// Doubt is what a decision line's detail says about a session left alone
+// because niwa can't tell whether a turn there was its own or a person's. The
+// zero value is no such turn.
+type Doubt string
+
+const (
+	// DoubtTurn is a turn in the transcript of the id the session runs under.
+	DoubtTurn Doubt = "a turn in doubt"
+	// DoubtOldID is a turn in the transcript of the id the session had before,
+	// whatever is in the current one's: nothing done later ends that doubt. It
+	// begins with DoubtTurn, so a reader finds both by the one.
+	DoubtOldID Doubt = "a turn in doubt from before the session changed its id"
+)
+
+// DoubtFor is the turn in doubt behind a decision with reason on f, "" when
+// something else is. Each of the reason words is about one of f's facts, so it
+// says which one the table went by.
+func (f SessionFacts) DoubtFor(reason DecisionReason) Doubt {
+	switch {
+	case reason == WhyActivityUnreadable && !f.LastPersonActivity.OK:
+		return f.PersonDoubt
+	case (reason == WhyUnattributedUnreadable || reason == WhyTurnInDoubt) && !f.LastUnattributedActivity.OK:
+		return f.UnattributedDoubt
+	}
+	return ""
+}
+
+// showDoubt puts the turn in doubt behind l's reason, if there is one, on l's
+// detail, before what a command said there.
+func (l *DecisionLine) showDoubt(f SessionFacts) {
+	switch d := string(f.DoubtFor(l.Reason)); {
+	case d == "":
+	case l.Detail == "":
+		l.Detail = d
+	default:
+		l.Detail = d + "; " + l.Detail
+	}
+}
+
+// UnattributedUnknown is the reason word for a LastUnattributedActivity that
+// isn't OK.
+func (f SessionFacts) UnattributedUnknown() DecisionReason {
+	if f.TurnInDoubt {
+		return WhyTurnInDoubt
+	}
+	return WhyUnattributedUnreadable
 }
 
 // PromptOwner says whether something other than a person in the session owns
@@ -355,7 +412,7 @@ func Decide(in DecideInput) (Decision, DecisionReason) {
 	case !in.Facts.LastPersonActivity.OK:
 		return DecisionCantTell, WhyActivityUnreadable
 	case !in.Facts.LastUnattributedActivity.OK:
-		return DecisionCantTell, WhyUnattributedUnreadable
+		return DecisionCantTell, in.Facts.UnattributedUnknown()
 	case in.FirstSeen.IsZero():
 		return DecisionCantTell, WhyAgeUnknown
 	}
@@ -456,6 +513,7 @@ var decisionReasons = []decisionReasonRow{
 	{WhyAttemptsUnreadable, DecisionCantTell, "the session's kept state (its dialog, first-seen time, attempt count and wakes, and what a stop's line needs) or the host's act history couldn't be read; the file is left as it is"},
 	{WhyActivityUnreadable, DecisionCantTell, "when a person was last active in the session couldn't be read"},
 	{WhyUnattributedUnreadable, DecisionCantTell, "the time of the session's last unattributed turn, a human-labelled turn niwa can give to neither a person nor a program, couldn't be read"},
+	{WhyTurnInDoubt, DecisionCantTell, "the watcher owes the session a wake, and niwa can't tell whether a person was there, because the session's last unattributed turn came within two minutes of a prompt of niwa's, so the wake isn't sent"},
 	{WhyAgeUnknown, DecisionCantTell, "the kept state holds no first-seen time for the dialog"},
 	{WhyInteractive, DecisionLeave, "the session runs in interactive mode, or its launch record names no mode; with a workspace `mode` command that has `final_say`, the command answered `interactive` (the line names it, with the answer's basis and holder when it gave them and `mode_source: workspace`)"},
 	{WhyHeld, DecisionLeave, "the session holds a wait record and stands on a question dialog, or on a permission prompt with a question among its pending calls; only where the workspace configures no `needs` read, whose rows below take this one's place, or on a finishing wake, which reads no case. On a stopped or stalled session's line it is any wait record the session holds"},
@@ -477,7 +535,7 @@ var decisionReasons = []decisionReasonRow{
 	{WhyUnattributedActive, DecisionLeave, "the session had an unattributed turn within the last 30 minutes: a human-labelled turn niwa can give to neither a person nor a program, or an entry that may be a person's and that niwa can't count, at the latest time it may have been written, so it is left alone as a person's would be"},
 	{WhyTooSoon, DecisionLeave, "the dialog has stood less than 10 minutes since the pass that first saw it (a permission prompt that follows another is a dialog of its own, and one niwa can't tell from the last starts the time again), or, where a workspace `mode` command has `final_say`, since the session last turned auto (the answer's `since`, or niwa's own record's time when niwa's record decides), whichever is later. On a stopped session's line, its process died and this is the first pass in a row that finds it dead: the runner may be about to start it again itself"},
 	{WhyNobodyThere, DecisionWouldAct, "nothing above applies: `act` where acting is on, `would-act` where it's off"},
-	{WhyOutcomeLost, DecisionCantTell, "the observer restarted during an act and found the session running again, so the act's outcome is lost; no attempt is counted"},
+	{WhyOutcomeLost, DecisionCantTell, "the observer restarted during an act, so the act's outcome is lost, and no wake is owed for it: the session was running again, or stopped after a turn that began since and ended by itself, or nothing shows that the act stopped it, which leaves a mark; no attempt is counted"},
 	{WhyWakeStale, DecisionCantTell, "a pending wake was cleared without a wake: the session is no longer stopped on the turn the stop recorded, its instance is gone, or the wake is 24 hours old"},
 	{WhyStoppedOnPurpose, DecisionLeave, "somebody stopped the session with `niwa stop`, and nobody has taken it up again since with a turn typed in it, an answer to a permission prompt, `niwa retask` or `niwa resume`; it is neither stopped nor woken, and a wake it was owed is dropped"},
 	{WhyReleaseUnknown, DecisionCantTell, "somebody stopped the session with `niwa stop`, and niwa can't tell whether anybody has taken it up again since: something after the stop doesn't say who sent it, or the session's transcript or ledger couldn't be read or doesn't reach back to the stop; it is neither stopped nor woken, and a wake it was owed is dropped"},

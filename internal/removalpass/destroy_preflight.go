@@ -25,8 +25,13 @@ type DestroyKept struct {
 	// listing or the gate's own answer failed.
 	Answer string
 	// Items is the same reasons as named items: each says which check made
-	// it (the gate or the session listing) and its own answer.
+	// it (the gate, the session listing or an owed wake) and its own answer.
 	Items []PreflightItem
+	// Damaged is the file of a damaged session record that may name the
+	// instance, or "". GateUnasked is that the workspace has a pre-removal
+	// command and it wasn't started because of that record.
+	Damaged     string
+	GateUnasked bool
 }
 
 // PreflightItem is one reason the preflight keeps an instance: the check that
@@ -35,6 +40,9 @@ type PreflightItem struct {
 	Check  removal.CheckName
 	Reason string
 	Answer string
+	// Repair is whether Reason names something a person can repair, after which
+	// the same command can tell. Only an owed wake's item sets it.
+	Repair bool
 	// Sessions are the ids of the sessions a session item holds, each one
 	// workspace.ValidSessionID accepts, so a caller can run niwa stop <id>.
 	Sessions []string
@@ -58,13 +66,21 @@ type PreflightRun struct {
 	deadline  time.Time
 	Out       io.Writer
 	Grace     *sessionlist.GraceWarning
-	ctx       context.Context // as RemovalGate's
+	// OwedWakes adds what OwedWakeItems finds, for a run with a List whose
+	// session store could be read: a store that can't be keeps every instance
+	// with a reason of its own. The verdict-only question leaves it off: the
+	// rule it asks too reads the same from the facts.
+	OwedWakes bool
+	// Calls runs the listing UnrecordedSessionWhy takes, which is never List's.
+	Calls *ClaudeCalls
+	ctx   context.Context // as RemovalGate's
 }
 
 // PreflightKept finds the instances of r that something still needs: a
 // session that runs in one, a record or a path that can't be read and might be
-// one's, or the workspace's before_remove command. It prints only warnings.
-// The command package's destroyPreflight calls it and says more.
+// one's, the workspace's before_remove command or, where r asks, an owed wake.
+// It prints only warnings. The command package's destroyPreflight calls it and
+// says more.
 func PreflightKept(r PreflightRun) []DestroyKept {
 	items := make(map[string][]PreflightItem, len(r.Dirs))
 	workspaceRoot, instanceDirs := r.Root, r.Dirs
@@ -74,9 +90,31 @@ func PreflightKept(r PreflightRun) []DestroyKept {
 	var (
 		mappings      []workspace.SessionMapping
 		unreadRecords []error
+		storeErr      error
 	)
+	// The sessions without a record come before every other reading, since their
+	// listing can take a while and what is read here isn't all read again before
+	// the removal. What it finds is listed after the command was asked, so that
+	// the command hears what it heard without this.
+	unrecorded := map[string]string{}
 	if r.List != nil {
-		var storeErr error
+		ctx := r.ctx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		for _, d := range instanceDirs {
+			unrecorded[filepath.Clean(d)] = UnrecordedSessionWhy(WithClaudeCalls(ctx, r.Calls), workspaceRoot, d)
+		}
+	}
+	damaged, damagedWhys, unasked := map[string]string{}, map[string]string{}, map[string]bool{}
+	recorded, unreadHere, readErr := workspace.ReadSessionStore(workspaceRoot)
+	for _, d := range instanceDirs {
+		if recs, here := damagedFor(recorded, unreadHere, d); len(recs) > 0 {
+			dir := filepath.Clean(d)
+			damaged[dir], damagedWhys[dir] = damagedFile(recs[0]), damagedReason(recs, here, dir, anywhereByHand)
+		}
+	}
+	if r.List != nil {
 		mappings, unreadRecords, storeErr = workspace.ReadSessionStore(workspaceRoot)
 		rows := sync.OnceValues(func() ([]ClaudeSessionRow, error) { return r.List(context.Background()) })
 		for _, d := range instanceDirs {
@@ -94,6 +132,10 @@ func PreflightKept(r PreflightRun) []DestroyKept {
 	if gate.Active() {
 		ids := map[string][]string{}
 		byPath, idsErr := SessionIDsByInstance(workspaceRoot)
+		if idsErr == nil {
+			// A damaged record the first reading would have shown isn't known then.
+			idsErr = readErr
+		}
 		for path, sids := range byPath {
 			ids[filepath.Clean(path)] = append(ids[filepath.Clean(path)], sids...)
 		}
@@ -105,6 +147,18 @@ func PreflightKept(r PreflightRun) []DestroyKept {
 				// while niwa doesn't know them. With its declaration unread it
 				// isn't started either, and the gate says why and what to do.
 				items[dir] = append(items[dir], PreflightItem{Check: removal.CheckGate, Reason: "the instance's sessions couldn't be read: " + idsErr.Error(), Answer: clidoc.AnswerCouldNotCheck})
+				continue
+			}
+			if damaged[dir] != "" && gate.CfgErr == nil {
+				// Nor while a damaged record may hide one of them. A command that
+				// isn't asked hasn't let the instance go, so the record keeps it
+				// where nothing else does: a run without a List has no session
+				// item, and one with a List reads again what the record is of,
+				// which can have changed since.
+				unasked[dir] = true
+				if len(items[dir]) == 0 {
+					items[dir] = append(items[dir], PreflightItem{Check: removal.CheckGate, Reason: damagedWhys[dir], Answer: clidoc.AnswerCouldNotCheck})
+				}
 				continue
 			}
 			var ended EndedReading
@@ -123,13 +177,30 @@ func PreflightKept(r PreflightRun) []DestroyKept {
 		}
 	}
 
+	if storeErr == nil {
+		for _, d := range instanceDirs {
+			dir := filepath.Clean(d)
+			if why := unrecorded[dir]; why != "" {
+				items[dir] = append(items[dir], PreflightItem{Check: removal.CheckSession, Reason: why, Answer: clidoc.AnswerCouldNotCheck})
+			}
+		}
+	}
+
+	// A session store that can't be read is a reason of its own already.
+	if r.OwedWakes && storeErr == nil {
+		for _, d := range instanceDirs {
+			dir := filepath.Clean(d)
+			items[dir] = append(items[dir], owedWakeItems(workspaceRoot, mappings, dir, dir, false)...)
+		}
+	}
+
 	var kept []DestroyKept
 	for _, d := range instanceDirs {
 		dir := filepath.Clean(d)
 		if len(items[dir]) == 0 {
 			continue
 		}
-		k := DestroyKept{Instance: dir, Items: items[dir]}
+		k := DestroyKept{Instance: dir, Items: items[dir], Damaged: damaged[dir], GateUnasked: unasked[dir]}
 		answers := make([]string, 0, len(items[dir]))
 		for _, it := range items[dir] {
 			k.Reasons = append(k.Reasons, it.Reason)

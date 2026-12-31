@@ -125,7 +125,10 @@ read, an instance another session uses or might, an instance a live process
 is using (each is named by its pid, program and first argument, with nothing
 shown after the argument's first space, colon, =, comma or semicolon, or a
 full-width or small form of one), and an
-instance the workspace's before-removal gate keeps. The gate
+instance the workspace's before-removal gate keeps. So is an instance with a
+session niwa stopped and still owes a wake, gave up on waking or can't tell
+about; no flag of cleanup goes past that, and niwa destroy --force <name> is
+what removes it anyway. The gate
 is asked with step destroy, as niwa destroy asks it, and only when nothing
 about the instance's sessions blocks the cleanup; otherwise a gate the
 workspace declares is named as not checked. An instance holding work
@@ -609,7 +612,7 @@ func cleanupSession(ctx context.Context, c sessionlist.Candidate, target string,
 		if err := recoverAside(c.InstancePath); err != nil {
 			return unfinished(err)
 		}
-		// The marker and .niwa/ are usable or the way out is by hand, and an
+		// The marker and .niwa/ are usable or the refusal says how to go on, and an
 		// earlier removal's staged remains and begun worktree removals are
 		// finished, all before any judgment.
 		if err := markerUnreadableError(c.InstancePath); err != nil {
@@ -630,7 +633,11 @@ func cleanupSession(ctx context.Context, c sessionlist.Candidate, target string,
 		state, err := workspace.LoadState(c.InstancePath)
 		plan.removalBegan = err == nil && state.EffectiveLifecycle() == workspace.LifecycleRemoving
 	}
+	// Asked before the readings below, which aren't all taken again before the
+	// removal: its listing can take a while, and they would be that much older.
+	unrecorded := removalpass.UnrecordedSessionWhy(ctx, c.WorkspaceRoot, c.InstancePath, c.SessionID)
 	others := readCleanupSharing(c)
+	others.unrecorded = unrecorded
 	listing, runningID := cleanupReadEntry(ctx, c, spec, others, &plan, b)
 	// Every removal below is of this one session, listed under runningID.
 	ctx = removalpass.WithContinuedRemovalSession(ctx, c.SessionID, runningID)
@@ -644,10 +651,12 @@ func cleanupSession(ctx context.Context, c sessionlist.Candidate, target string,
 
 // cleanupSharing is the workspace's session records, read once: the other
 // ones that name the instance, by its name or its stored path, or err when
-// they can't all be read or placed.
+// they can't all be read or placed. unrecorded is the reason a listed session
+// without a record keeps the instance, read before them.
 type cleanupSharing struct {
-	mappings []workspace.SessionMapping
-	err      error
+	mappings   []workspace.SessionMapping
+	err        error
+	unrecorded string
 }
 
 func readCleanupSharing(c sessionlist.Candidate) cleanupSharing {
@@ -680,14 +689,14 @@ func readCleanupSharing(c sessionlist.Candidate) cleanupSharing {
 	return s
 }
 
-// names reports whether a session record for session names the instance.
-func (s cleanupSharing) names(session string) bool {
-	for _, m := range s.mappings {
-		if m.SessionID == session {
-			return true
+// mapping is the session record for session that names the instance, or nil.
+func (s cleanupSharing) mapping(session string) *workspace.SessionMapping {
+	for i := range s.mappings {
+		if s.mappings[i].SessionID == session {
+			return &s.mappings[i]
 		}
 	}
-	return false
+	return nil
 }
 
 // cleanupReadEntry reads the session's state the way its agent's declaration
@@ -750,7 +759,7 @@ func cleanupReadEntry(ctx context.Context, c sessionlist.Candidate, spec agentpl
 		}
 		for _, s := range obs.Strays {
 			b.namesSession(s)
-			b.refuse(cleanupInstanceShared, "Claude Code lists %s working in instance %s; %s", otherSession(s.SessionID), c.InstanceName, b.strayWayOut(s.SessionID, s.ID, others.names(s.SessionID)))
+			b.refuse(cleanupInstanceShared, "Claude Code lists %s working in instance %s; %s", otherSession(s.SessionID), c.InstanceName, b.strayWayOut(s.SessionID, s.ID, others.mapping(s.SessionID)))
 		}
 		unremovable := true
 		switch {
@@ -846,6 +855,10 @@ func cleanupSharedCheck(ctx context.Context, c sessionlist.Candidate, others cle
 		b.refuse(retaskStateUnknown, "%s; %s", others.err, cleanupRunAgain)
 		return nil
 	}
+	if why := others.unrecorded; why != "" {
+		b.refuse(retaskStateUnknown, "%s; %s", removal.ScrubEvidence(why, removalpass.UnitEvidenceMax), cleanupRunAgain)
+		return nil
+	}
 	ids := []string{c.SessionID}
 	now := time.Now()
 	for _, m := range others.mappings {
@@ -869,7 +882,7 @@ func cleanupSharedCheck(ctx context.Context, c sessionlist.Candidate, others cle
 						continue
 					}
 					if listing.lists(m.SessionID) {
-						b.refuse(cleanupInstanceShared, "Claude Code lists %s, which is recorded as using instance %s; %s", otherSession(m.SessionID), c.InstanceName, b.strayWayOut(m.SessionID, "", true))
+						b.refuse(cleanupInstanceShared, "Claude Code lists %s, which is recorded as using instance %s; %s", otherSession(m.SessionID), c.InstanceName, b.strayWayOut(m.SessionID, "", &m))
 						continue
 					}
 				}
@@ -900,7 +913,7 @@ func cleanupSharedCheck(ctx context.Context, c sessionlist.Candidate, others cle
 			}
 			b.refuse(retaskStateUnknown, "niwa can't read the state of %s, so it can't tell whether it also uses instance %s; %s", otherSession(m.SessionID), c.InstanceName, why)
 		default:
-			b.refuse(cleanupInstanceShared, "%s also uses instance %s, and niwa can't say it is gone; %s", otherSession(m.SessionID), c.InstanceName, b.strayWayOut(m.SessionID, "", true))
+			b.refuse(cleanupInstanceShared, "%s also uses instance %s, and niwa can't say it is gone; %s", otherSession(m.SessionID), c.InstanceName, b.strayWayOut(m.SessionID, "", &m))
 		}
 	}
 	return ids
@@ -1025,6 +1038,38 @@ func cleanupInstance(ctx context.Context, cc *removalpass.ClaudeCalls, c session
 	var listing *removal.Listing
 	if p.onDisk {
 		listing = removalpass.ListProcessesFunc(ctx, env)
+	}
+
+	// A wake niwa owes a session of the instance, or gave up on, is asked about
+	// before the gate, which isn't run once the sessions keep the instance.
+	// Neither --discard-unpushed nor --confirm waives it. What can't be told adds
+	// no reason to a cleanup that is refused already: what stopped the check may be
+	// what refused it, and running cleanup again asks afresh. But the ways on from a
+	// wake that counts offer a removal that could lose that wake too, so they name it
+	// first, and the repair where there is one.
+	checkOwedWakes := func() {
+		refused := b.blocked()
+		var items, untold []removalpass.PreflightItem
+		hidden := ""
+		for _, it := range removalpass.OwedWakeItems(root, dir) {
+			if !refused || it.Answer != clidoc.AnswerCouldNotCheck {
+				items = append(items, it)
+			} else {
+				untold = append(untold, it)
+				hidden += "; " + it.Reason
+			}
+		}
+		for i, it := range items {
+			// The ways on are for all of them, so they come once, after the last.
+			way := ""
+			if i == len(items)-1 {
+				way = hidden + "; " + owedWakeWay(root, []string{dir}, append(slices.Clone(items), untold...))
+			}
+			b.refuseAnswered(it.Answer, retaskStateUnknown, "instance %s was kept: %s; nothing was removed%s", c.InstanceName, it.Reason, way)
+		}
+	}
+	if p.onDisk {
+		checkOwedWakes()
 	}
 
 	// The gate is asked with destroy's step: to the workspace's command a
@@ -1288,6 +1333,7 @@ func cleanupInstance(ctx context.Context, cc *removalpass.ClaudeCalls, c session
 		// since. A re-read that finds something restores the marker.
 		restoreMarker, err = removalpass.BeginRemoval(dir, func() error {
 			cleanupRecheck(worktrees, env)
+			checkOwedWakes()
 			if !b.blocked() {
 				lookAgain()
 			}

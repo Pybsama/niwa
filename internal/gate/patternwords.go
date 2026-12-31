@@ -62,7 +62,9 @@ func ClassifyLine(text string, opts shellops.Options) shellops.Result {
 	again := shellops.Classify(text, opts)
 	res.Operations = append(res.Operations, again.Operations...)
 	res.Commands = append(res.Commands, again.Commands...)
+	res.Reads = append(res.Reads, again.Reads...)
 	res.Writes = append(res.Writes, again.Writes...)
+	res.Gone = append(res.Gone, again.Gone...)
 	res.Refs = append(res.Refs, again.Refs...)
 	res.RedirectGlobs = append(res.RedirectGlobs, again.RedirectGlobs...)
 	// A removal is by name only when both readings say so: the matched

@@ -17,7 +17,6 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/tsukumogami/niwa/internal/agent"
-	"github.com/tsukumogami/niwa/internal/agentplan"
 	"github.com/tsukumogami/niwa/internal/claudeconfig"
 	"github.com/tsukumogami/niwa/internal/cli/sessionattach"
 	"github.com/tsukumogami/niwa/internal/enginebase"
@@ -56,7 +55,6 @@ var resumeRefusalWords = []string{
 	retaskHooksMissing,
 	retaskDirNotTrusted,
 	retaskStateUnknown,
-	retaskPolicyTightened,
 	retaskAgentUnsupported,
 	retaskCopyKept,
 	retaskStraySession,
@@ -139,9 +137,9 @@ func resumeGoldenCases() []resumeGoldenCase {
 			mod: func(r *workspace.LaunchRecord) { r.DispatchProfile = "lean" },
 		},
 		{
-			// The machine's dispatch permission mode is one resume can't
-			// order against the recorded mode.
-			name: "policy-tightened", word: retaskPolicyTightened,
+			// The machine is set never to ask, so the worker comes back in
+			// that mode and not in the recorded default.
+			name: "policy-never-asks", present: true,
 			before: func(t *testing.T, f *resumeFixture) { f.setHostMode(t, "dontAsk") },
 		},
 		{
@@ -395,18 +393,18 @@ func (f *resumeFixture) listJob(t *testing.T, state string, pid int) {
 // notices, which depend on the machine's vault and store.
 func installResumeGoldenSeams(t *testing.T) {
 	t.Helper()
-	prevProvision, prevLaunch, prevCapture := provisionInstanceNamedFunc, resumeLaunchFunc, dispatchCapture
+	prevProvision, prevLaunch, prevCapture := provisionInstanceNamedFunc, resumeLaunchFunc, resumeCapture
 	provisionInstanceNamedFunc = func(ctx context.Context, root, name string) (provisionResult, error) {
 		res, err := prevProvision(ctx, root, name)
 		res.Keys, res.Notices = nil, nil
 		return res, err
 	}
 	resumeLaunchFunc = func(context.Context, string, []string, string, []string) error { return nil }
-	dispatchCapture = func(agentplan.SessionRecords, string, string, time.Duration, func() time.Time, time.Duration) (string, string, error) {
+	resumeCapture = func(context.Context, resumeLook, time.Duration) (string, string, error) {
 		return resumeTestSessionID, retaskTestShort, nil
 	}
 	t.Cleanup(func() {
-		provisionInstanceNamedFunc, resumeLaunchFunc, dispatchCapture = prevProvision, prevLaunch, prevCapture
+		provisionInstanceNamedFunc, resumeLaunchFunc, resumeCapture = prevProvision, prevLaunch, prevCapture
 	})
 }
 

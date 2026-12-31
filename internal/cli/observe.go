@@ -116,11 +116,11 @@ auto session standing on a dialog with nobody there moving again through
 niwa retask's stop and wake, with a fixed message, and records what came
 of it. Everywhere else the record says what it would have done.
 
-Any niwa command that finds a watched session and no watcher starts one and
-says so in one line, so a watcher that was killed comes back with the next
-command. The watcher
-stops by itself once every session it watched is finished or gone, and
-writes a final pass line before it goes.
+Most niwa commands that find a watched session and no watcher start one and
+say so in one line, so a watcher that was killed comes back with the next of
+them. niwa sessions starts none, and niwa observe ensure makes this check and
+does nothing else. The watcher stops by itself once every session it watched
+is finished or gone, and writes a final pass line before it goes.
 
 Each session line carries one of these classes, the state it lines up
 with, and the action acting work would have taken (WOULD):
@@ -344,6 +344,10 @@ again. Once a day the watcher scores the record again: when a
 condition no longer holds it removes the marker itself and records a
 decision line with reason "disarmed" naming the condition.
 
+Killing the watcher doesn't switch acting off: a later niwa command starts
+it again, and it reads the same marker. To switch acting off, run niwa
+observe disarm. arm says so on the terminal before it shows the code.
+
 Once armed, where the decision table ends in acting the watcher stops the
 session and wakes it in place through niwa retask's path, as the observer:
 every open call is declined, nothing is approved or answered, and the wake
@@ -388,6 +392,12 @@ var observeDisarmCmd = &cobra.Command{
 
 disarm removes ~/.niwa/observer/armed. The next pass records would-act
 where it would have acted. A host that isn't armed is left as it is.
+
+The watcher starts nothing new from then on. A stop or a wake it is already
+carrying out still finishes. When that is a stop, the wake after it is
+refused and the session stays stopped. To get a session the watcher left
+stopped going again, run niwa retask <name> "<what to do next>".
+
 Unlike arm, disarm is open to every caller, an agent session included,
 since turning acting off only holds sessions where they are.`,
 	Args: cobra.NoArgs,
@@ -404,13 +414,13 @@ since turning acting off only holds sessions where they are.`,
 	},
 }
 
-// observeRunCmd is the watcher process dispatch starts, and any other command
-// restarts when it finds a watched session with no watcher. It is hidden
+// observeRunCmd is the watcher process dispatch starts, and most other commands
+// restart when they find a watched session with no watcher. It is hidden
 // because no one runs it by hand: it is started detached, and a second one
 // exits once its wait for the host's lock runs out.
 var observeRunCmd = &cobra.Command{
 	Use:    "run",
-	Short:  "Run the session watcher (started by niwa dispatch and restarted by any niwa command)",
+	Short:  "Run the session watcher (started by niwa dispatch and restarted by most niwa commands)",
 	Hidden: true,
 	Args:   cobra.NoArgs,
 	// No hook of its own: rootPersistentPreRun runs for it and returns right
@@ -493,8 +503,14 @@ func observerConfig(home, pathEnv string, log io.Writer) observe.Config {
 		DaemonLog:    runner.DaemonLog(home, os.Getenv),
 		BootTime:     removal.BootTime,
 		CurrentID:    observerCurrentID(home),
-		FillIn:       observerFillIn(home),
-		Facts:        observerFacts,
+		// Whether the session's instance was removed and another made at its
+		// path since.
+		InstanceRetaken: observerInstanceRetaken,
+		// Whether another instance the session was put in is there
+		// (observe_other_instance.go).
+		OtherInstance: observerOtherInstance,
+		FillIn:        observerFillIn(home),
+		Facts:         observerFacts,
 		// The same facts by the same rule, for a stopped or stalled session.
 		// They and StopFacts share one memory of the transcripts they read;
 		// Facts and StopStanding, asked about a dialog, scan the transcript
@@ -565,11 +581,19 @@ func armRefusalFor(a attribution.Attribution) error {
 	return fmt.Errorf("acting stays off: arming the session watcher is a person's decision, and niwa can't place this caller as a person at a terminal (%s); nothing was written", a.Evidence)
 }
 
-// confirmArm asks the person at the controlling terminal to type the code
-// before the marker is written.
+// armTerms is what arm shows on the terminal before it asks for the code:
+// what arming turns on, and how to switch it off again.
+const armTerms = "arming turns the session watcher's acting on for this host: where its decision table ends in acting, it stops and wakes dispatched sessions.\n" +
+	"\n" +
+	"Killing the watcher doesn't switch this off: a later niwa command starts it again. " +
+	"To switch it off, run `niwa observe disarm`. " +
+	"It starts nothing new from then on; a session it had already stopped may stay stopped until you run `niwa retask <name> \"<what to do next>\"`.\n" +
+	"\n"
+
+// confirmArm shows armTerms and asks the person at the controlling terminal
+// to type the code before the marker is written.
 func confirmArm() error {
-	show := "arming turns the session watcher's acting on for this host: where its decision table ends in acting, it stops and wakes dispatched sessions."
-	switch err := confirmOnTerminal(show, "arm the session watcher"); {
+	switch err := confirmOnTerminal(armTerms, "arm the session watcher"); {
 	case err == nil:
 		return nil
 	case errors.Is(err, errNoTerminal):
@@ -613,13 +637,21 @@ var observeArmedBy = func() (observe.ArmedBy, error) {
 // These are the facts a dialog is decided on, and a wake still owed to a
 // session a dialog's act stopped, in the pass and again right before an act.
 // observerBringBackFacts gives a stopped or stalled session's by the same rule
-// (observedTurns), and differs only in how it reads the transcript.
+// (observedTurns), and differs in how it reads the transcript and in that no
+// wake is owed there (wakeOwed).
 func observerFacts(m observe.Marker, now time.Time) observe.SessionFacts {
 	c, ok := observedCandidate(m)
 	if !ok {
 		return observe.SessionFacts{}
 	}
-	return observedFacts(c, m, now)
+	return observedFacts(c, m, now, wakeOwed(m))
+}
+
+// wakeOwed reports whether the watcher owes m's session a wake, or can't tell
+// because the state it keeps for the session can't be read.
+func wakeOwed(m observe.Marker) bool {
+	st, err := observe.ReadUnstickState(enginebase.HomeDir(), m.SessionID)
+	return err != nil || st.PendingWake != nil
 }
 
 // observedFacts are the facts of m's session, c in niwa's records, as of now:
@@ -627,9 +659,13 @@ func observerFacts(m observe.Marker, now time.Time) observe.SessionFacts {
 // that the document doesn't carry (countPossible). The time m's session left an
 // id whose transcript isn't read any more (observe.Marker.IDLeftAt) is one: a
 // person may have typed there right before.
-func observedFacts(c sessionlist.Candidate, m observe.Marker, now time.Time) observe.SessionFacts {
-	person, unattributed := observedActivity(c, m, now)
+//
+// With owed, no turn in doubt ends (observedActivity): an owed wake isn't sent
+// while a turn is in doubt.
+func observedFacts(c sessionlist.Candidate, m observe.Marker, now time.Time, owed bool) observe.SessionFacts {
+	person, unattributed, doubts := observedActivity(c, m, now, owed)
 	facts := factsFromDocument(sessionFactsWith(c, sessionlist.ActivityDoc(person, unattributed)))
+	facts.TurnInDoubt, facts.PersonDoubt, facts.UnattributedDoubt = doubts.owed, doubts.person, doubts.unattributed
 	if m.IDLeftAt.After(person.MaybeAt) {
 		person.MaybeAt = m.IDLeftAt
 	}
@@ -708,6 +744,21 @@ func currentIDs(home string, m observe.Marker) observe.CurrentIDs {
 	}
 	running, certain := removalpass.ObservedRunningID(recorded, m.Instance, m.WorkspaceRoot, observerRecordsRoot(home))
 	return observe.CurrentIDs{Running: running, Recorded: recorded, Certain: certain}
+}
+
+// observerInstanceRetaken is observe.Config's InstanceRetaken. It compares the
+// dispatch m names with the one the instance's authority record names, never
+// session ids: a dispatch keeps its id when Claude Code or niwa resume gives
+// its session a new one, resume and reset put the same dispatch's record back,
+// and a dispatch writes its own into the new instance it makes. A record that is
+// missing, can't be read or names no dispatch says nothing, and neither does a
+// marker that names none.
+func observerInstanceRetaken(m observe.Marker) bool {
+	if !authority.ValidDispatchID(m.DispatchID) {
+		return false
+	}
+	rec, found, err := workspace.ReadAuthorityRecord(m.Instance)
+	return err == nil && found && rec.DispatchID != m.DispatchID
 }
 
 // movedRecordedID is the id niwa's records have m's session by when they don't
@@ -795,19 +846,93 @@ func observedCandidate(m observe.Marker) (sessionlist.Candidate, bool) {
 // is in the first transcript, so the second one's opening turn counts as any
 // other does. The later of the two transcripts' entries niwa can't place
 // (Activity.MaybeAt) goes with the person's, whichever that is.
-func observedActivity(c sessionlist.Candidate, m observe.Marker, now time.Time) (person, unattributed activity.Activity) {
+//
+// In a session that never changed its id, an unattributed turn niwa can't tell
+// from another counts at the latest time it may have been (Activity.DoubtAt)
+// once a turn or answer that is a person's came after it. Without a later one
+// it stays unknown. That holds also where niwa's entries claim every turn in
+// doubt, so that the person's own activity reads as an earlier one, and where
+// one of them claims a turn after the person's, which may be a person's too.
+//
+// A turn without a readable time is no turn in doubt, and keeps none open. It
+// counts as no later than the next dated one after it in the file, because the
+// file is only ever added to. So a person's later turn covers it, and one after
+// that turn holds the session by itself for a while (countPossible).
+//
+// After a changed id it stays unknown whatever came later: the turns are spread
+// over two transcripts, or one isn't read any more (observe.Marker.IDLeftAt), and
+// niwa can't be sure there that no person was cut off. It also stays unknown
+// while a wake is owed, and doubts.owed then says that this is why.
+func observedActivity(c sessionlist.Candidate, m observe.Marker, now time.Time, owed bool) (person, unattributed activity.Activity, doubts turnDoubts) {
 	if c.SessionID == m.SessionID {
-		return observedTurns(c, now)
+		person, unattributed = observedTurns(c, now)
+		doubt := unattributed.DoubtAt
+		again := person.State == activity.StateAt && person.At.After(doubt)
+		if !doubt.IsZero() && again && !owed && m.IDLeftAt.IsZero() {
+			unattributed = activity.Activity{State: activity.StateAt, At: doubt}
+		}
+		return person, unattributed, doubtsOf(owed, person, unattributed, nil, nil)
 	}
 	first := c
 	c.SessionID = m.SessionID
 	c.ScanTranscript = countOpening(c.ScanTranscript)
 	person, unattributed = observedTurns(c, now)
-	if !transcriptMissing(first) {
-		p, u := observedTurns(first, now)
-		person, unattributed = laterActivity(person, p), laterActivity(unattributed, u)
+	if transcriptMissing(first) {
+		return person, unattributed, doubtsOf(owed, person, unattributed, nil, nil)
 	}
-	return person, unattributed
+	p, u := observedTurns(first, now)
+	doubts = doubtsOf(owed, person, unattributed, &p, &u)
+	return laterActivity(person, p), laterActivity(unattributed, u), doubts
+}
+
+// turnDoubts are the turns in doubt behind a session's two activities, for a
+// decision line's detail. owed says that a wake is owed and one of the
+// unattributed turns is in doubt.
+type turnDoubts struct {
+	owed                 bool
+	person, unattributed observe.Doubt
+}
+
+// doubtsOf are the turns in doubt behind person and unattributed, read under
+// the id the session runs under, and behind oldPerson and oldUnattributed, read
+// under the one it had before, nil when nothing was. With owed, a doubtful
+// unattributed turn alone keeps the wake from being sent, so it's named
+// whatever the other transcript reads.
+func doubtsOf(owed bool, person, unattributed activity.Activity, oldPerson, oldUnattributed *activity.Activity) turnDoubts {
+	d := turnDoubts{person: doubtBehind(person, oldPerson), unattributed: doubtBehind(unattributed, oldUnattributed)}
+	if !owed {
+		return d
+	}
+	switch {
+	case oldUnattributed != nil && !oldUnattributed.DoubtAt.IsZero():
+		d.owed, d.unattributed = true, observe.DoubtOldID
+	case !unattributed.DoubtAt.IsZero():
+		d.owed, d.unattributed = true, observe.DoubtTurn
+	}
+	return d
+}
+
+// doubtBehind is the turn in doubt that makes an activity unknown, a under the
+// id the session runs under and old under the one before. A doubt under the old
+// id goes first, since only that one never ends. There is none where either
+// can't be read for another reason, which a turn in doubt would hide. A read
+// that only didn't reach far enough back is no such reason.
+func doubtBehind(a activity.Activity, old *activity.Activity) observe.Doubt {
+	inDoubt := func(a activity.Activity) bool {
+		return a.State == activity.StateUnknown && a.Reason == activity.ReasonAmbiguousClaim && !a.LedgerUnread
+	}
+	unreadable := func(a activity.Activity) bool {
+		return a.State == activity.StateUnknown && a.Reason != activity.ReasonBeyondRead && !inDoubt(a)
+	}
+	switch {
+	case unreadable(a) || old != nil && unreadable(*old):
+		return ""
+	case old != nil && inDoubt(*old):
+		return observe.DoubtOldID
+	case inDoubt(a):
+		return observe.DoubtTurn
+	}
+	return ""
 }
 
 // countOpening is scan, or the usual one when it's nil, for a transcript that
@@ -896,7 +1021,7 @@ func observerBringBackFacts(transcripts *transcriptMemory) func(observe.Marker, 
 			return observe.SessionFacts{}
 		}
 		c.ScanTranscript = transcripts.scan
-		return observedFacts(c, m, now)
+		return observedFacts(c, m, now, false)
 	}
 }
 

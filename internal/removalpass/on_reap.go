@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/tsukumogami/niwa/internal/childoutput"
 	"github.com/tsukumogami/niwa/internal/config"
 	"github.com/tsukumogami/niwa/internal/enginebase"
 	"github.com/tsukumogami/niwa/internal/hostdir"
@@ -396,8 +397,11 @@ func (s *OnReapStep) exec(command string, timeout time.Duration, cutBy string, r
 	cmd.Env = s.secrets.commandEnv(func(declared []string) []string {
 		return onReapEnv(declared, r, ConfiguredCommandPATH(s.WorkspaceRoot))
 	}, s.cfg.Env, slices.Concat(s.cfg.Secrets, s.cfg.OptionalSecrets))
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
+	// What the command was given and inherited goes before either is cut.
+	handed := childoutput.Handed(hideSecrets(ctx, s.secrets.secrets), cmd)
+	out, errOut := childoutput.NewWriter(handed, stdout), childoutput.NewWriter(handed, stderr)
+	cmd.Stdout = out
+	cmd.Stderr = errOut
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		// The group id is the shell's pid (Setpgid with Pgid 0).
@@ -411,6 +415,8 @@ func (s *OnReapStep) exec(command string, timeout time.Duration, cutBy string, r
 	}
 	s.Ran = true
 	err := cmd.Wait()
+	out.Close()
+	errOut.Close()
 	var exitErr *exec.ExitError
 	switch {
 	case err == nil:
@@ -662,14 +668,16 @@ func (s *OnReapStep) dropHeldOnReapFailures(sessionID string) {
 	_ = os.Remove(path)
 }
 
-// removeLaunchNotes removes the session's hold, its stop note and its state
-// file with its lock file, the per-session files niwa keeps in the launch
-// store, once the session's mapping is gone. Reap and destroy both end a
-// session through deleteMapping, so both clear them here; a session that is
-// gone can't lift its own hold, a stop note left behind would outlive the stop
-// it describes, and a state file left behind would give a later resume of the
-// same launch record a mode it didn't start with. A file that is already gone
-// is no error.
+// removeLaunchNotes removes the session's hold, its stop note, its running
+// mode record and its state file with its lock file, the per-session files
+// niwa keeps in the launch store, once the session's mapping is gone. Reap and
+// destroy both end a session through deleteMapping, so both clear them here; a
+// session that is gone can't lift its own hold, a stop note left behind would
+// outlive the stop it describes, and a state file left behind would give a
+// later resume of the same launch record a mode it didn't start with. A running
+// mode left behind would count for such a resume until its gate hook records
+// one; it is removed without the hook's lock, on purpose (RemoveRunningMode). A
+// file that is already gone is no error.
 func (s *OnReapStep) removeLaunchNotes(sessionID string) {
 	if _, err := workspace.RemoveHold(s.WorkspaceRoot, sessionID); err != nil {
 		fmt.Fprintf(s.Out, "niwa: warning: removing the hold of session %s: %s\n",
@@ -677,6 +685,10 @@ func (s *OnReapStep) removeLaunchNotes(sessionID string) {
 	}
 	if err := workspace.RemoveStopNote(s.WorkspaceRoot, sessionID); err != nil {
 		fmt.Fprintf(s.Out, "niwa: warning: removing the stop note of session %s: %s\n",
+			ScrubOnReapText(sessionID, 80), ScrubOnReapText(err.Error(), 400))
+	}
+	if err := workspace.RemoveRunningMode(s.WorkspaceRoot, sessionID); err != nil {
+		fmt.Fprintf(s.Out, "niwa: warning: removing the running mode of session %s: %s\n",
 			ScrubOnReapText(sessionID, 80), ScrubOnReapText(err.Error(), 400))
 	}
 	if err := workspace.RemoveSessionState(s.WorkspaceRoot, sessionID); err != nil {

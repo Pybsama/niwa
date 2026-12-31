@@ -13,6 +13,7 @@ import (
 	"github.com/tsukumogami/niwa/internal/authcheck"
 	"github.com/tsukumogami/niwa/internal/authority"
 	"github.com/tsukumogami/niwa/internal/config"
+	"github.com/tsukumogami/niwa/internal/dispatchmode"
 	"github.com/tsukumogami/niwa/internal/enginebase"
 	"github.com/tsukumogami/niwa/internal/launchplan"
 	"github.com/tsukumogami/niwa/internal/modecap"
@@ -241,8 +242,8 @@ func TestDispatchModeCap_FlagWithinBeatsWiderSetting(t *testing.T) {
 }
 
 // heldUnder is the widest mode a worker under d alone gets.
-func heldUnder(d dispatcherMode) string {
-	return modecap.Widest((&modeCap{dispatchers: []dispatcherMode{d}}).modes())
+func heldUnder(d dispatchmode.Dispatcher) string {
+	return modecap.Widest((&modeCap{Dispatchers: []dispatchmode.Dispatcher{d}}).asHeld().Modes())
 }
 
 // A launch record that fails its checks is no record, whatever mode it holds.
@@ -277,11 +278,11 @@ func TestDispatchModeCap_FailingRecordIsUnknown(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			root, _ := authorityWorkspace(t, r8aExample, "")
 			recordLaunchMode(t, root, parentDispatchID, "bypassPermissions")
-			if d := launchedMode(root, parentDispatchID); heldUnder(d) != "bypassPermissions" {
+			if d := dispatchmode.Launched(root, parentDispatchID); heldUnder(d) != "bypassPermissions" {
 				t.Fatalf("the intact record reads as %+v", d)
 			}
 			damage(t, root)
-			if d := launchedMode(root, parentDispatchID); d.unknown == "" || heldUnder(d) != "default" {
+			if d := dispatchmode.Launched(root, parentDispatchID); d.Unknown == "" || heldUnder(d) != "default" {
 				t.Errorf("the damaged record reads as %+v", d)
 			}
 		})
@@ -323,6 +324,45 @@ func TestDispatchModeCap_TwoDispatchers(t *testing.T) {
 	}
 }
 
+// An instance's dispatch niwa can't name isn't the calling session, which is
+// a named dispatcher here. The narrowing line and the refusal say which of the
+// two has no mode on record.
+func TestDispatchModeCap_NamesTheInstancesDispatch(t *testing.T) {
+	const maker = ": the dispatch that made the instance has no permission mode on record (niwa can't tell which dispatch made the instance this runs in), so it counts as default"
+	for name, flag := range map[string]string{"narrowed": "", "refused": "bypassPermissions"} {
+		t.Run(name, func(t *testing.T) {
+			resetParentFrom(t)
+			root, f := authorityWorkspace(t, r8aExample, hostModeTOML("bypassPermissions"))
+			own := installedInstance(t, root, "test-ws-own", strings.ReplaceAll(parentRecord(t), parentDispatchID, otherDispatchID))
+			old := installedInstance(t, root, "test-ws-old", "")
+			recordLaunchMode(t, root, otherDispatchID, "bypassPermissions")
+			plainTerminalEnv(t)
+			checkMapping(t, root, callerSessionID, own, workspace.MappingOriginDispatch, otherDispatchID)
+			checkMapping(t, root, resumedSessionID, old, workspace.MappingOriginDispatch, "")
+			t.Setenv("CLAUDE_CODE_SESSION_ID", callerSessionID)
+			dispatchParentFrom, dispatchParentFromSet = old, true
+			dispatchPermissionMode = flag
+			var pass []string
+			captureLaunchPassthrough(f, &pass)
+			_, stderr, err := runDispatchCmd(t, "do a thing")
+			if flag != "" {
+				if err == nil {
+					t.Fatalf("a worker in %s wasn't refused\n%s", flag, stderr)
+				}
+				requireAll(t, err.Error(), maker)
+				return
+			}
+			if err != nil {
+				t.Fatalf("%v\n%s", err, stderr)
+			}
+			if got := argvMode(t, pass); got != "default" {
+				t.Errorf("mode %q, want default\n%s", got, stderr)
+			}
+			requireAll(t, stderr, maker)
+		})
+	}
+}
+
 // A Codex worker has a sandbox, not a permission mode, so only a dispatcher
 // that may do anything starts one.
 func TestDispatchModeCap_CodexWorkerNeedsABypassDispatcher(t *testing.T) {
@@ -336,7 +376,7 @@ func TestDispatchModeCap_CodexWorkerNeedsABypassDispatcher(t *testing.T) {
 			}
 			root, _ := authorityWorkspace(t, r8aExample, "")
 			recordLaunchMode(t, root, parentDispatchID, dispatcher)
-			c := &modeCap{dispatchers: []dispatcherMode{launchedMode(root, parentDispatchID)}}
+			c := &modeCap{Dispatchers: []dispatchmode.Dispatcher{dispatchmode.Launched(root, parentDispatchID)}}
 			err := c.refuseWider("", agent.AgentCodex, spec.Flags)
 			if dispatcher == "bypassPermissions" {
 				if err != nil {
@@ -374,7 +414,7 @@ func TestDispatchModeCap_CodexDispatcherIsUnknown(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if d := launchedMode(root, parentDispatchID); d.unknown == "" || !strings.Contains(d.unknown, "codex") {
+	if d := dispatchmode.Launched(root, parentDispatchID); d.Unknown == "" || !strings.Contains(d.Unknown, "codex") {
 		t.Errorf("a Codex dispatcher reads as %+v", d)
 	}
 }
@@ -384,7 +424,7 @@ func TestDispatchModeCap_CodexDispatcherIsUnknown(t *testing.T) {
 // what launchplan.DerivePermissionMode gives, untouched.
 func TestDispatchModeCap_UnchangedCommandLines(t *testing.T) {
 	flags := claudeLaunchSpec().Flags
-	for _, c := range []*modeCap{nil, {}, {dispatchers: []dispatcherMode{{dispatchID: parentDispatchID, mode: "bypassPermissions"}}}} {
+	for _, c := range []*modeCap{nil, {}, {Dispatchers: []dispatchmode.Dispatcher{{DispatchID: parentDispatchID, Mode: "bypassPermissions"}}}} {
 		for _, explicit := range append([]string{"", "notAMode"}, config.DispatchPermissionModes...) {
 			for _, host := range append([]string{""}, config.DispatchPermissionModes...) {
 				for _, posture := range []string{"", "ask", "bypass"} {
@@ -418,7 +458,7 @@ func TestDispatchModeCap_GrandchildIsHeldToo(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("the worker has no authority record: %v", err)
 	}
-	if d := launchedMode(child.root, rec.DispatchID); d.unknown != "" || d.mode != "auto" {
+	if d := dispatchmode.Launched(child.root, rec.DispatchID); d.Unknown != "" || d.Mode != "auto" {
 		t.Fatalf("the worker's launch record reads as %+v, want auto", d)
 	}
 	resetParentFrom(t)
@@ -439,59 +479,65 @@ func TestDispatchModeCap_GrandchildIsHeldToo(t *testing.T) {
 func TestDispatchModeCap_DispatchLeavesItsDispatchersRecord(t *testing.T) {
 	for _, flag := range []string{"", "bypassPermissions", "plan"} {
 		got := dispatchUnder(t, "auto", "bypassPermissions", flag, true)
-		if d := launchedMode(got.root, parentDispatchID); d.mode != "auto" {
+		if d := dispatchmode.Launched(got.root, parentDispatchID); d.Mode != "auto" {
 			t.Errorf("after a dispatch with --permission-mode %q the dispatcher's record reads %+v", flag, d)
 		}
 	}
 }
 
-// A worker narrowed to a mode resume and retask refuse hears so in the line
-// that narrows it. One narrowed to a mode they can order doesn't.
-func TestDispatchModeCap_SaysWhenTheWorkerCantBeResumed(t *testing.T) {
-	for mode, noted := range map[string]bool{"auto": true, "dontAsk": true, "acceptEdits": false, "default": false, "plan": false} {
-		t.Run(mode, func(t *testing.T) {
-			got := dispatchUnder(t, mode, "bypassPermissions", "", false)
+// A worker narrowed to a mode that current policy won't let it keep hears so in
+// the line that narrows it, which says to continue its work with a new dispatch.
+// Under bypassPermissions it may keep any mode, so the line says nothing more.
+func TestDispatchModeCap_SaysWhenRetaskWontWakeTheWorker(t *testing.T) {
+	const note = "niwa retask won't wake this worker"
+	for _, tc := range []struct{ dispatcher, policy, want string }{
+		{"auto", "acceptEdits", ". niwa retask won't wake this worker while current policy gives acceptEdits, which niwa can't rank against auto; continue its work with a new dispatch"},
+		{"acceptEdits", "auto", ". niwa retask won't wake this worker while current policy gives auto, which niwa can't rank against acceptEdits; continue its work with a new dispatch"},
+		{"auto", "default", ". niwa retask won't wake this worker while current policy gives default, which is stricter; continue its work with a new dispatch"},
+		{"acceptEdits", "dontAsk", ". niwa retask won't wake this worker while current policy gives dontAsk, which never asks; continue its work with a new dispatch"},
+		{"dontAsk", "auto", ""},
+		{"default", "auto", ""},
+		{"auto", "bypassPermissions", ""},
+		{"dontAsk", "bypassPermissions", ""},
+		{"acceptEdits", "bypassPermissions", ""},
+		{"plan", "bypassPermissions", ""},
+	} {
+		t.Run(tc.dispatcher+" policy "+tc.policy, func(t *testing.T) {
+			got := dispatchUnder(t, tc.dispatcher, tc.policy, "", false)
 			lines := capLines(got.stderr)
-			if got.err != nil || got.mode != mode || len(lines) != 1 {
-				t.Fatalf("launched in %q, %v, want %s and one line\n%s", got.mode, got.err, mode, got.stderr)
+			if got.err != nil || got.mode != tc.dispatcher || len(lines) != 1 {
+				t.Fatalf("launched in %q, %v, want %s and one line\n%s", got.mode, got.err, tc.dispatcher, got.stderr)
 			}
-			note := "niwa resume and niwa retask refuse a worker launched in " + mode
-			if strings.Contains(lines[0], note) != noted {
-				t.Errorf("the line says %q: %v, want %v\n%s", note, !noted, noted, lines[0])
+			if tc.want == "" && strings.Contains(lines[0], note) || !strings.HasSuffix(lines[0], tc.want) {
+				t.Errorf("the line should end in %q\n%s", tc.want, lines[0])
 			}
 		})
 	}
 }
 
-// resume and retask take the mode from the record and current policy, and
-// only ever tighten it, so running one on itself can't raise a session's
-// mode, whatever the machine setting says by then. A recorded auto or dontAsk
-// isn't one they can order: TestResume_RefusesAModeItCantOrder and
-// TestRetask_RefusesAModeItCantOrder.
-func TestStricterPermissionMode_NeverRaisesARecordedMode(t *testing.T) {
-	order := claudeLaunchSpec().PermissionModes
-	for _, recorded := range append([]string{""}, order...) {
-		for _, current := range append([]string{"", "auto", "dontAsk"}, order...) {
-			if mode, _ := launchplan.StricterPermissionMode(order, recorded, current); !modecap.Permits([]modecap.Dispatcher{{Mode: recorded}}, mode) {
-				t.Errorf("recorded %q under current policy %q gives %q", recorded, current, mode)
+// wakeNote speaks exactly where retask refuses, by the same hand-written table
+// retask is held to, and gives the reason retask's refusal gives.
+func TestWakeNote_MatchesTheWakeTable(t *testing.T) {
+	for _, row := range wakeModeTable {
+		for policy, cell := range row.cells {
+			got := wakeNote(row.recorded, policy)
+			if cell == wakeModeWakes {
+				if got != "" {
+					t.Errorf("narrowed to %q from %q: %q, but retask wakes it", row.recorded, policy, got)
+				}
+				continue
+			}
+			want := ". niwa retask won't wake this worker while current policy gives " + displayMode(policy) + ", " +
+				wakeModeRelation(row.recorded, policy) + "; continue its work with a new dispatch"
+			if got != want {
+				t.Errorf("narrowed to %q from %q: %q, want %q", row.recorded, policy, got, want)
 			}
 		}
 	}
 }
 
-// wakeNote asks modecap which modes resume and retask can order, and they ask
-// the launch spec, so the two have to name the same ones.
-func TestWakeNote_MatchesTheModesResumeCanOrder(t *testing.T) {
-	order := claudeLaunchSpec().PermissionModes
-	for _, mode := range config.DispatchPermissionModes {
-		if got, want := wakeNote(mode) == "", slices.Contains(order, mode); got != want {
-			t.Errorf("%s: no note %v, but resume can order it: %v", mode, got, want)
-		}
-	}
-}
-
-// check reports auto and dontAsk, which dispatch launches in but resume can't
-// order. A mode Claude Code doesn't have stays unrecorded.
+// check reports auto and dontAsk, which dispatch launches in but which don't
+// compare with every other mode. A mode Claude Code doesn't have stays unrecorded.
 func TestRecordLaunchPermission_EveryClaudeMode(t *testing.T) {
 	rec := workspace.LaunchRecord{Agent: string(agent.AgentClaude)}
 	for _, mode := range config.DispatchPermissionModes {

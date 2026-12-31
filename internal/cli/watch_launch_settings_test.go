@@ -113,8 +113,8 @@ func TestLaunchSettingsOfAnInstanceThatStays(t *testing.T) {
 			}
 			failDestroy(t)
 			prunePass(t, root)
-			if _, err := watch.LoadStagedRecord(root, rec.Handle); err == nil {
-				t.Error("the pass didn't discard the review, so this shows nothing")
+			if _, err := watch.LoadStagedRecord(root, rec.Handle); err != nil {
+				t.Errorf("the pass discarded a review it can't tell about: %v", err)
 			}
 			return rec.InstancePath
 		},
@@ -132,6 +132,7 @@ func TestLaunchSettingsOfAnInstanceThatStays(t *testing.T) {
 			f := setupDecide(t)
 			writeTestFile(t, launchSettingsOf(t, f.inst), `{}`)
 			writeDecideFile(t, filepath.Join(f.store.Decided(), "stub-decision"), "0000000005 accepted")
+			f.plantExport(t)
 			if _, _, err := runDecide(t, false, decideTestHandle, "accept"); decideWord(err) != decideAlreadyDecided {
 				t.Fatalf("err = %v, want already-decided", err)
 			}
