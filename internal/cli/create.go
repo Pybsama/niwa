@@ -209,7 +209,7 @@ func runCreate(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	result, err := loadWorkspaceConfig(configPath)
+	result, err := loadConfigExplainingAside(configPath)
 	if err != nil {
 		return err
 	}

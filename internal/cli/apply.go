@@ -182,7 +182,7 @@ func runApply(cmd *cobra.Command, args []string) error {
 	}
 
 	configDir := filepath.Dir(configPath)
-	result, err := loadWorkspaceConfig(configPath)
+	result, err := loadConfigExplainingAside(configPath)
 	if err != nil {
 		return err
 	}
@@ -516,9 +516,9 @@ func rootOnlySkipLine(n int) string {
 	return fmt.Sprintf("niwa: refreshed the workspace root only; %d instances were not re-converged (pass --cascade to re-converge them)", n)
 }
 
-// loadWorkspaceConfig gives apply and create the same two-folder diagnostic
+// loadConfigExplainingAside gives apply and create the same two-folder diagnostic
 // as discovery when they read a path straight from the registry.
-func loadWorkspaceConfig(path string) (*config.ParseResult, error) {
+func loadConfigExplainingAside(path string) (*config.ParseResult, error) {
 	result, err := config.Load(path)
 	if !errors.Is(err, fs.ErrNotExist) || filepath.Base(path) != config.ConfigFile {
 		return result, err
